@@ -18,6 +18,9 @@ describe('Navide Browser source manifest', () => {
     const parsed = parseManifestV2(raw)
     expect(parsed.id).toBe('navide.browser')
     expect(parsed.version).toBe('1.2.0')
+    // The credential tools need the Host's vault (Navide 0.2.58): older Hosts
+    // must not be offered this version.
+    expect(parsed.engines?.navide).toBe('>=0.2.58')
     const backend = parsed.backend!
     // Every tool's method is declared, and every declared method is served by a tool.
     expect([...new Set(backend.agentTools!.map((tool) => tool.method))].sort()).toEqual([...backend.methods].sort())
