@@ -1767,6 +1767,32 @@ def raw_cdp(bridge: Bridge, view_id: str, arguments: dict[str, Any]) -> dict[str
     return {"method": method, **_bounded_json(result, CDP_RESULT_MAX_CHARS)}
 
 
+# Agent tool method -> the Host's password-vault operation on the web port.
+CREDENTIAL_OPERATIONS = {
+    "browser.credentials": "credentials",
+    "browser.credential.request": "requestCredential",
+    "browser.credential.fill": "fillCredential",
+}
+
+
+def credential_call(bridge: Bridge, view_id: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """A password-vault call, answered with exactly what the Host returned.
+
+    The Host checks origin, HTTPS and the user's consent and never sends a
+    password here; this side only names the view and, for fill, the handle.
+    """
+    host_arguments: dict[str, Any] = {"viewId": view_id}
+    if name == "browser.credential.fill":
+        handle = arguments.get("handle")
+        if not isinstance(handle, str) or not handle:
+            raise ToolError("INVALID_ARGUMENT", "handle must be a handle from browser_credentials or browser_credential_request.")
+        host_arguments["handle"] = handle
+    value = _call(bridge, CREDENTIAL_OPERATIONS[name], host_arguments)
+    if not _is_record(value):
+        raise BridgeFailure("PROTOCOL_ERROR")
+    return value
+
+
 def run_tool(
     name: str,
     arguments: dict[str, Any],
@@ -1846,6 +1872,9 @@ def run_tool(
         elif name == "browser.cdp":
             view_id = _resolve_tab(bridge, arguments, pane)
             value = {"viewId": view_id, **raw_cdp(bridge, view_id, arguments)}
+        elif name in CREDENTIAL_OPERATIONS:
+            view_id = _resolve_tab(bridge, arguments, pane)
+            value = credential_call(bridge, view_id, name, arguments)
         else:
             raise ToolError("UNKNOWN_METHOD", name)
     except ToolError as error:
@@ -1874,6 +1903,7 @@ TOOL_METHODS = frozenset(
         "browser.upload",
         "browser.takeover",
         "browser.cdp",
+        *CREDENTIAL_OPERATIONS,
     }
 )
 

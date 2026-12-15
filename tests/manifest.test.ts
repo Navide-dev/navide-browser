@@ -17,7 +17,7 @@ describe('Navide Browser source manifest', () => {
     const raw = JSON.parse(readFileSync(`${sourceDir}/manifest.json`, 'utf8')) as Record<string, unknown>
     const parsed = parseManifestV2(raw)
     expect(parsed.id).toBe('navide.browser')
-    expect(parsed.version).toBe('1.1.9')
+    expect(parsed.version).toBe('1.2.0')
     const backend = parsed.backend!
     // Every tool's method is declared, and every declared method is served by a tool.
     expect([...new Set(backend.agentTools!.map((tool) => tool.method))].sort()).toEqual([...backend.methods].sort())
