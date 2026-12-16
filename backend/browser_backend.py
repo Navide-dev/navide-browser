@@ -19,6 +19,7 @@ import re
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
 from typing import Any, Callable
 
@@ -81,7 +82,30 @@ HOST_CDP_METHODS = (
 )
 LOAD_WAIT_MAX_S = 15.0
 LOAD_WAIT_POLL_S = 0.2
-ACT_ACTIONS = ("click", "fill", "press", "select", "hover", "scroll", "goto", "back")
+ACT_ACTIONS = ("click", "fill", "press", "select", "hover", "scroll", "goto", "back", "verify")
+# Verification widgets, recognised by their iframe address: https, the
+# provider's own host, then the path (and, for hCaptcha, the frame name). A
+# checkbox is one click a person would make; a challenge needs the user.
+VERIFY_FRAMES = (
+    (frozenset({"www.google.com", "www.recaptcha.net"}), re.compile(r"^/recaptcha/(?:api2|enterprise)/anchor$"), "", "recaptcha", "checkbox"),
+    (frozenset({"www.google.com", "www.recaptcha.net"}), re.compile(r"^/recaptcha/(?:api2|enterprise)/bframe$"), "", "recaptcha", "challenge"),
+    (frozenset({"challenges.cloudflare.com"}), re.compile(r"^/"), "", "turnstile", "checkbox"),
+    (frozenset({"newassets.hcaptcha.com", "hcaptcha.com"}), re.compile(r"^/captcha/"), "checkbox", "hcaptcha", "checkbox"),
+    (frozenset({"newassets.hcaptcha.com", "hcaptcha.com"}), re.compile(r"^/captcha/"), "challenge", "hcaptcha", "challenge"),
+)
+VERIFY_MIN_FRAME_PX = 20
+VERIFY_SETTLE_S = 6.0
+VERIFY_POLL_S = 0.5
+UNUSUAL_TRAFFIC_RE = re.compile(r"^https://(?:www\.)?google\.[a-z.]+/sorry/", re.IGNORECASE)
+# Search engines get at most one search every SEARCH_MIN_INTERVAL_S seconds
+# and SEARCH_MAX_PER_MINUTE a minute, per engine, across every pane.
+SEARCH_HOST_RE = re.compile(
+    r"^(?:www\.)?(?:google\.[a-z.]+|bing\.com|duckduckgo\.com|search\.yahoo\.com|search\.brave\.com)$",
+    re.IGNORECASE,
+)
+SEARCH_PATH_RE = re.compile(r"^/(?:search|html/?)?(?:\?|$)|^/search/", re.IGNORECASE)
+SEARCH_MIN_INTERVAL_S = 8.0
+SEARCH_MAX_PER_MINUTE = 5
 REF_RE = re.compile(r"^@([1-9][0-9]{0,15})$")
 # AX roles that only wrap content; a nameless one is flattened into its parent.
 _STRUCTURAL_ROLES = frozenset({"generic", "none", "presentation", "InlineTextBox", "LineBreak"})
@@ -116,6 +140,10 @@ _snapshot_bases: dict[tuple[str | None, str], tuple[str, str | None]] = {}
 # Space any pane may use, another pane's take_over or finish leaves that
 # handoff's need-action state and note in place while the user holds control.
 _handoffs: dict[str, str | None] = {}
+# (viewId, document URL) pairs where verify already clicked once.
+_verify_tries: set[tuple[str, str]] = set()
+# Engine host -> monotonic times of the searches sent or reserved there.
+_search_times: dict[str, list[float]] = {}
 
 
 class DuplicateKeyError(ValueError):
@@ -933,6 +961,178 @@ def _http_url(value: Any) -> str:
     return value
 
 
+def _search_engine(url: str) -> str | None:
+    """The engine host when url is a search on a known search engine, else None."""
+    match = re.match(r"^https?://([^/?#:]+)(?::\d+)?([^#]*)", url, re.IGNORECASE)
+    if match is None or not SEARCH_HOST_RE.match(match.group(1)):
+        return None
+    path = match.group(2) or "/"
+    if not SEARCH_PATH_RE.match(path) or "q=" not in path and "p=" not in path:
+        return None
+    return re.sub(r"^www\.", "", match.group(1).lower())
+
+
+def _engine_host(url: Any) -> str | None:
+    """The engine host when url is any page on a known search engine."""
+    match = re.match(r"^https?://([^/?#:]+)", url, re.IGNORECASE) if isinstance(url, str) else None
+    if match is None or not SEARCH_HOST_RE.match(match.group(1)):
+        return None
+    return re.sub(r"^www\.", "", match.group(1).lower())
+
+
+def _pace_search(engine: str | None, sleep: Callable[[float], None]) -> int:
+    """Wait until another search on engine is due; the milliseconds waited."""
+    if engine is None:
+        return 0
+    with _state_lock:
+        now = time.monotonic()
+        times = [stamp for stamp in _search_times.get(engine, []) if stamp > now - 60.0]
+        due = now
+        if times:
+            due = max(due, times[-1] + SEARCH_MIN_INTERVAL_S)
+        if len(times) >= SEARCH_MAX_PER_MINUTE:
+            due = max(due, times[-SEARCH_MAX_PER_MINUTE] + 60.0)
+        times.append(due)
+        _search_times[engine] = times
+    wait_s = due - now
+    if wait_s > 0:
+        sleep(wait_s)
+    return int(wait_s * 1000)
+
+
+def _verify_frame(src: str) -> list[tuple[str, str]]:
+    """(provider, kind) for an iframe address that is a known verification widget."""
+    try:
+        parsed = urllib.parse.urlsplit(src)
+    except ValueError:
+        return []
+    if parsed.scheme != "https" or parsed.port is not None:
+        return []
+    host = (parsed.hostname or "").lower()
+    frame = urllib.parse.parse_qs(parsed.fragment).get("frame", [""])[0]
+    return [
+        (provider, kind)
+        for hosts, path, frame_name, provider, kind in VERIFY_FRAMES
+        if host in hosts and path.match(parsed.path) and (not frame_name or frame == frame_name)
+    ]
+
+
+def _verification(bridge: Bridge, view_id: str) -> dict[str, Any] | None:
+    """The verification on screen, if any: kind checkbox or challenge, and where.
+
+    Read from the Host's DOM snapshot, which reaches into shadow roots; the
+    widget's own frame is another site, so only its iframe box is used.
+    """
+    try:
+        metrics = _evaluate(bridge, view_id, "JSON.stringify([scrollX, scrollY, innerWidth, innerHeight])")
+        left, top, width, height = (float(item) for item in json.loads(metrics))
+        captured = _cdp(bridge, view_id, "DOMSnapshot.captureSnapshot", {"computedStyles": []})
+    except (BridgeFailure, ToolError, TypeError, ValueError):
+        return None
+    documents = captured.get("documents")
+    strings = captured.get("strings")
+    if not isinstance(documents, list) or not documents or not _is_record(documents[0]) or not isinstance(strings, list):
+        return None
+    document = documents[0]
+
+    def text(index: Any) -> str:
+        return strings[index] if isinstance(index, int) and 0 <= index < len(strings) and isinstance(strings[index], str) else ""
+
+    url = text(document.get("documentURL"))
+    nodes = document.get("nodes") or {}
+    names = nodes.get("nodeName") or []
+    attributes = nodes.get("attributes") or []
+    layout = document.get("layout") or {}
+    boxes = {
+        index: bounds
+        for index, bounds in zip(layout.get("nodeIndex") or [], layout.get("bounds") or [])
+        if isinstance(index, int) and isinstance(bounds, list) and len(bounds) >= 4
+    }
+    found: dict[str, dict[str, Any]] = {}
+    for index, name in enumerate(names):
+        if text(name).upper() != "IFRAME" or index not in boxes or index >= len(attributes):
+            continue
+        pairs = attributes[index] if isinstance(attributes[index], list) else []
+        src = next((text(pairs[i + 1]) for i in range(0, len(pairs) - 1, 2) if text(pairs[i]) == "src"), "")
+        x, y, w, h = (float(item) for item in boxes[index][:4])
+        on_screen = x < left + width and x + w > left and y < top + height and y + h > top
+        if not on_screen or w < VERIFY_MIN_FRAME_PX or h < VERIFY_MIN_FRAME_PX:
+            continue
+        for provider, kind in _verify_frame(src):
+            if kind not in found:
+                found[kind] = {"kind": kind, "provider": provider, "x": x - left, "y": y - top, "w": w, "h": h}
+    result = found.get("challenge") or found.get("checkbox")
+    if result is None:
+        return {"kind": "blocked", "url": url} if UNUSUAL_TRAFFIC_RE.match(url) else None
+    return {**result, "url": url}
+
+
+def _verification_note(view_id: str, found: dict[str, Any] | None) -> dict[str, Any] | None:
+    """What the agent sees about a verification, and what to do next."""
+    if found is None:
+        return None
+    if found["kind"] == "challenge":
+        return {
+            "kind": "challenge",
+            "provider": found["provider"],
+            "next": "This needs the user: call browser_handoff with a short note.",
+        }
+    if found["kind"] == "blocked":
+        return {
+            "kind": "blocked",
+            "next": "The site paused searches from this browser. Do not search again here; hand off or use another source.",
+        }
+    tried = (view_id, found["url"]) in _verify_tries
+    return {
+        "kind": "checkbox",
+        "provider": found["provider"],
+        "tried": tried,
+        "next": "Already tried once on this page: call browser_handoff."
+        if tried
+        else "Call browser_act with action verify, once.",
+    }
+
+
+def _verify(bridge: Bridge, view_id: str, sleep: Callable[[float], None]) -> dict[str, Any]:
+    """Click a checkbox verification once, as a person would, then report what followed."""
+    found = _verification(bridge, view_id)
+    if found is None or found["kind"] == "blocked":
+        raise ToolError("NO_VERIFICATION", "There is no checkbox verification on screen.")
+    if found["kind"] == "challenge":
+        raise ToolError("NEEDS_USER", "This verification asks for pictures or a puzzle: call browser_handoff.")
+    key = (view_id, found["url"])
+    with _state_lock:
+        if key in _verify_tries:
+            raise ToolError("ALREADY_TRIED", "verify already tried once on this page: call browser_handoff.")
+        if len(_verify_tries) > 200:
+            _verify_tries.clear()
+        _verify_tries.add(key)
+    x = found["x"] + min(30.0, found["w"] / 2)
+    y = found["y"] + found["h"] / 2
+    _mouse(bridge, view_id, "mouseMoved", x, y)
+    _mouse(bridge, view_id, "mousePressed", x, y, button="left", clickCount=1)
+    _mouse(bridge, view_id, "mouseReleased", x, y, button="left", clickCount=1)
+    outcome = "unknown"
+    waited = 0.0
+    while waited < VERIFY_SETTLE_S:
+        sleep(VERIFY_POLL_S)
+        waited += VERIFY_POLL_S
+        after = _verification(bridge, view_id)
+        if after is None or after["url"] != found["url"]:
+            outcome = "passed"
+            break
+        if after["kind"] == "challenge":
+            outcome = "challenge"
+            break
+    nexts = {
+        "passed": "The verification is gone; carry on.",
+        "challenge": "It now asks for pictures or a puzzle: call browser_handoff.",
+        "unknown": "Take a snapshot or screenshot: carry on if the box shows a check mark or the page moved on, "
+        "otherwise call browser_handoff. Do not click it again.",
+    }
+    return {"verification": outcome, "next": nexts[outcome]}
+
+
 def act(
     bridge: Bridge,
     view_id: str,
@@ -976,6 +1176,15 @@ def act(
         if arguments.get("ref") is not None:
             node = _backend_node(arguments.get("ref"))
             _cdp(bridge, view_id, "DOM.focus", {"backendNodeId": node})
+        if key.endswith("Enter"):
+            # Enter in a search engine's box sends a search.
+            try:
+                engine = _engine_host(_evaluate(bridge, view_id, "location.href"))
+            except BridgeFailure:
+                engine = None
+            paced = _pace_search(engine, sleep)
+            if paced:
+                result["pacedMs"] = paced
         _press(bridge, view_id, key)
         navigates = key.endswith("Enter")
     elif action == "select":
@@ -1005,6 +1214,9 @@ def act(
         _mouse(bridge, view_id, "mouseWheel", x, y, deltaX=delta_x, deltaY=delta_y)
     elif action == "goto":
         url = _http_url(arguments.get("url"))
+        paced = _pace_search(_search_engine(url), sleep)
+        if paced:
+            result["pacedMs"] = paced
         navigated = _cdp(bridge, view_id, "Page.navigate", {"url": url})
         if isinstance(navigated.get("errorText"), str) and navigated["errorText"]:
             raise ToolError("NAVIGATION_FAILED", navigated["errorText"])
@@ -1017,6 +1229,9 @@ def act(
             raise ToolError("NO_HISTORY", "There is no previous page.")
         _cdp(bridge, view_id, "Page.navigateToHistoryEntry", {"entryId": entries[index - 1]["id"]})
         navigates = True
+    elif action == "verify":
+        result.update(_verify(bridge, view_id, sleep))
+        navigates = result["verification"] == "passed"
     if navigates:
         # A click or Enter may or may not navigate; give it a moment to start.
         sleep(0.3)
@@ -1156,8 +1371,10 @@ def wait_for_control(
 
 def open_space(bridge: Bridge, arguments: dict[str, Any], pane: str | None) -> dict[str, Any]:
     url = arguments.get("url")
+    paced = 0
     if url is not None:
         url = _http_url(url)
+        paced = _pace_search(_search_engine(url), time.sleep)
     explicit = arguments.get("viewId")
     views = _usable_views(bridge, pane)
     if isinstance(explicit, str) and explicit:
@@ -1189,7 +1406,10 @@ def open_space(bridge: Bridge, arguments: dict[str, Any], pane: str | None) -> d
             raise ToolError("NAVIGATION_FAILED", navigated["errorText"])
     loaded = wait_for_load(bridge, view_id) if url is not None else True
     view = _find_view(bridge, view_id) or {"viewId": view_id}
-    return {"loaded": loaded, "view": _view_summary(view)}
+    opened: dict[str, Any] = {"loaded": loaded, "view": _view_summary(view)}
+    if paced:
+        opened["pacedMs"] = paced
+    return opened
 
 
 def _set_state(bridge: Bridge, view_id: str, state: str, note: Any) -> None:
@@ -1572,9 +1792,16 @@ def run_tool(
             if scope == "viewport" and filter_ == "all" and arguments.get("root") is None:
                 remember_snapshot(pane, view_id, url, taken)
             value = {"viewId": view_id, **taken}
+            note = _verification_note(view_id, _verification(bridge, view_id))
+            if note is not None:
+                value["verification"] = note
         elif name == "browser.act":
             view_id = _resolve_view(bridge, arguments, pane)
             value = {"viewId": view_id, **act(bridge, view_id, arguments, pane=pane)}
+            if "snapshot" in value and "verification" not in value:
+                note = _verification_note(view_id, _verification(bridge, view_id))
+                if note is not None:
+                    value["verification"] = note
         elif name == "browser.screenshot":
             view_id = _resolve_view(bridge, arguments, pane)
             value = {"viewId": view_id, **screenshot(bridge, view_id)}
