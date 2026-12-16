@@ -19,6 +19,7 @@ import re
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
 from typing import Any, Callable
 
@@ -82,14 +83,15 @@ HOST_CDP_METHODS = (
 LOAD_WAIT_MAX_S = 15.0
 LOAD_WAIT_POLL_S = 0.2
 ACT_ACTIONS = ("click", "fill", "press", "select", "hover", "scroll", "goto", "back", "verify")
-# Verification widgets, recognised by their iframe address. A checkbox is one
-# click a person would make; a challenge (pictures, puzzles) needs the user.
+# Verification widgets, recognised by their iframe address: https, the
+# provider's own host, then the path (and, for hCaptcha, the frame name). A
+# checkbox is one click a person would make; a challenge needs the user.
 VERIFY_FRAMES = (
-    (re.compile(r"/recaptcha/(?:api2|enterprise)/anchor"), "recaptcha", "checkbox"),
-    (re.compile(r"/recaptcha/(?:api2|enterprise)/bframe"), "recaptcha", "challenge"),
-    (re.compile(r"^https://challenges\.cloudflare\.com/"), "turnstile", "checkbox"),
-    (re.compile(r"hcaptcha\.com/.*frame=checkbox"), "hcaptcha", "checkbox"),
-    (re.compile(r"hcaptcha\.com/.*frame=challenge"), "hcaptcha", "challenge"),
+    (frozenset({"www.google.com", "www.recaptcha.net"}), re.compile(r"^/recaptcha/(?:api2|enterprise)/anchor$"), "", "recaptcha", "checkbox"),
+    (frozenset({"www.google.com", "www.recaptcha.net"}), re.compile(r"^/recaptcha/(?:api2|enterprise)/bframe$"), "", "recaptcha", "challenge"),
+    (frozenset({"challenges.cloudflare.com"}), re.compile(r"^/"), "", "turnstile", "checkbox"),
+    (frozenset({"newassets.hcaptcha.com", "hcaptcha.com"}), re.compile(r"^/captcha/"), "checkbox", "hcaptcha", "checkbox"),
+    (frozenset({"newassets.hcaptcha.com", "hcaptcha.com"}), re.compile(r"^/captcha/"), "challenge", "hcaptcha", "challenge"),
 )
 VERIFY_MIN_FRAME_PX = 20
 VERIFY_SETTLE_S = 6.0
@@ -998,6 +1000,23 @@ def _pace_search(engine: str | None, sleep: Callable[[float], None]) -> int:
     return int(wait_s * 1000)
 
 
+def _verify_frame(src: str) -> list[tuple[str, str]]:
+    """(provider, kind) for an iframe address that is a known verification widget."""
+    try:
+        parsed = urllib.parse.urlsplit(src)
+    except ValueError:
+        return []
+    if parsed.scheme != "https" or parsed.port is not None:
+        return []
+    host = (parsed.hostname or "").lower()
+    frame = urllib.parse.parse_qs(parsed.fragment).get("frame", [""])[0]
+    return [
+        (provider, kind)
+        for hosts, path, frame_name, provider, kind in VERIFY_FRAMES
+        if host in hosts and path.match(parsed.path) and (not frame_name or frame == frame_name)
+    ]
+
+
 def _verification(bridge: Bridge, view_id: str) -> dict[str, Any] | None:
     """The verification on screen, if any: kind checkbox or challenge, and where.
 
@@ -1039,8 +1058,8 @@ def _verification(bridge: Bridge, view_id: str) -> dict[str, Any] | None:
         on_screen = x < left + width and x + w > left and y < top + height and y + h > top
         if not on_screen or w < VERIFY_MIN_FRAME_PX or h < VERIFY_MIN_FRAME_PX:
             continue
-        for pattern, provider, kind in VERIFY_FRAMES:
-            if pattern.search(src) and kind not in found:
+        for provider, kind in _verify_frame(src):
+            if kind not in found:
                 found[kind] = {"kind": kind, "provider": provider, "x": x - left, "y": y - top, "w": w, "h": h}
     result = found.get("challenge") or found.get("checkbox")
     if result is None:

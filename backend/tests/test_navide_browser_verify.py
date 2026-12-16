@@ -218,3 +218,25 @@ def test_enter_in_a_search_engine_box_is_paced_but_elsewhere_is_not(monkeypatch:
     for _ in range(2):
         answer = browser.run_tool("browser.act", {"space": "s", "action": "press", "key": "Enter"}, shop, None)
     assert "pacedMs" not in answer
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        "https://evil.example/recaptcha/api2/anchor?k=x",
+        "https://www.google.com.evil.example/recaptcha/api2/anchor",
+        "http://www.google.com/recaptcha/api2/anchor",
+        "https://evil.example/?u=https://challenges.cloudflare.com/x",
+        "https://evil.example/hcaptcha.com/captcha/#frame=checkbox",
+    ],
+)
+def test_a_lookalike_frame_on_another_host_is_not_a_verification(src: str) -> None:
+    bridge = VerifyBridge([(src, [100, 200, 304, 78])], url="https://example.com/")
+    assert "verification" not in _snapshot(bridge)
+    assert browser.run_tool("browser.act", {"space": "s", "action": "verify"}, bridge, None)["error"] == "NO_VERIFICATION"
+    assert bridge.clicks() == []
+
+
+def test_hcaptcha_is_told_apart_by_its_frame_name() -> None:
+    checkbox = "https://newassets.hcaptcha.com/captcha/v1/abc/static/hcaptcha.html#frame=checkbox&id=1"
+    assert _snapshot(VerifyBridge([(checkbox, [0, 0, 303, 78])], url="https://example.com/"))["verification"]["kind"] == "checkbox"
