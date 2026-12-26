@@ -10,15 +10,19 @@ stdout is reserved for compact protocol frames; diagnostics belong on stderr.
 
 from __future__ import annotations
 
+import ctypes
 import difflib
+import ipaddress
 import json
 import math
 import os
 import queue
 import re
+import socket
 import sys
 import threading
 import time
+import unicodedata
 import urllib.parse
 import uuid
 from typing import Any, Callable
@@ -53,6 +57,38 @@ EVALUATE_MAX_TIMEOUT_MS = 30_000
 EVALUATE_DEFAULT_TIMEOUT_MS = 10_000
 # browser_cdp: a raw result's JSON text is bounded the same way as a snapshot.
 CDP_RESULT_MAX_CHARS = 400_000
+# browser_markdown and browser_read_pages. The Host refuses a bridge result over
+# 192 KiB, so a page's text travels in pieces (3 bytes a character at most,
+# before JSON escapes).
+MARKDOWN_SCOPES = ("main", "page")
+MARKDOWN_PIECE_CHARS = 40_000
+MARKDOWN_PAGE_MAX_CHARS = 2_000_000
+MARKDOWN_DEFAULT_CHARS = 20_000
+MARKDOWN_MAX_CHARS = 200_000
+MARKDOWN_SCRIPT_TIMEOUT_MS = 10_000
+READ_PAGES_MAX_URLS = 50
+READ_PAGES_AT_ONCE = 5
+READ_PAGES_UNKNOWN_MEMORY = 2
+READ_PAGES_MEMORY_RESERVE = 1024 * 1024 * 1024
+READ_PAGES_MEMORY_EACH = 300 * 1024 * 1024
+# The whole call, inside the Host's 120 s limit with time left to close tabs.
+READ_PAGES_BUDGET_S = 100.0
+READ_PAGE_MAX_S = 25.0
+READ_PAGE_MIN_S = 5.0
+READ_PAGE_GRACE_S = 3.0
+READ_PAGE_EXTRACT_S = 5.0
+READ_PAGE_SHORT_CHARS = 500
+READ_PAGE_SETTLE_POLLS = 8
+READ_PAGE_SETTLE_POLL_S = 0.4
+READ_PAGES_POLL_S = 0.25
+READ_PAGES_LOOK_S = 0.25
+# Tabs one call may leave to the user over a permission request before it opens no more.
+READ_PAGES_MAX_ASKED = 3
+READ_PAGES_RESULT_BYTES = 700_000
+# An address in the answer of a batch: fifty long ones must leave room for text.
+READ_PAGES_URL_CHARS = 2048
+# The Space of a caller that is not a pane.
+READ_PAGES_SPACE = "read-pages"
 # browser_upload: the Host takes 1 to 16 files per call.
 UPLOAD_MAX_FILES = 16
 TAKE_OVER_NOTE = "Agent asks to continue"
@@ -140,6 +176,14 @@ _snapshot_bases: dict[tuple[str | None, str], tuple[str, str | None]] = {}
 # Space any pane may use, another pane's take_over or finish leaves that
 # handoff's need-action state and note in place while the user holds control.
 _handoffs: dict[str, str | None] = {}
+# Tabs browser_read_pages has open now: no other tool takes one for the
+# Space's own tab. The second set is the ones it could not close (a cancelled
+# call); the next call closes them.
+_reading_tabs: set[str] = set()
+_left_open_tabs: set[str] = set()
+# Tabs it lost because their page asked for a permission: Navide refuses it and
+# gives the tab to the user, who did nothing and may not even be looking.
+_asked_tabs: set[str] = set()
 # (viewId, document URL) pairs where verify already clicked once.
 _verify_tries: set[tuple[str, str]] = set()
 # Engine host -> monotonic times of the searches sent or reserved there.
@@ -587,11 +631,26 @@ def _space_name(arguments: dict[str, Any], pane: str | None) -> str | None:
     return pane_space_name(pane) if pane else None
 
 
+def _set_aside(views: list[dict[str, Any]]) -> set[str]:
+    """The tabs browser_read_pages is reading, or lost to a permission request
+    and the user has not handed back."""
+    back = {view.get("viewId") for view in views if view.get("control") != "user"}
+    with _state_lock:
+        _asked_tabs.difference_update(back)
+        return _reading_tabs | _asked_tabs
+
+
 def _space_tabs(views: list[dict[str, Any]], name: str | None) -> list[dict[str, Any]]:
     """Every view (tab) of one Space, in the Host's order."""
     if not name:
         return []
-    return [view for view in views if view.get("space") == name and isinstance(view.get("viewId"), str)]
+    reading = _set_aside(views)
+    return [
+        view
+        for view in views
+        if view.get("space") == name and isinstance(view.get("viewId"), str)
+        and view["viewId"] not in reading and view.get("openerViewId") not in reading
+    ]
 
 
 def _named_view(views: list[dict[str, Any]], name: str | None) -> str | None:
@@ -1767,6 +1826,710 @@ def raw_cdp(bridge: Bridge, view_id: str, arguments: dict[str, Any]) -> dict[str
     return {"method": method, **_bounded_json(result, CDP_RESULT_MAX_CHARS)}
 
 
+# ---------------------------------------------------------------------------
+# Page text as Markdown: browser_markdown and browser_read_pages
+# ---------------------------------------------------------------------------
+
+# Values that sign someone in must not travel in a link. The name is matched
+# plain or percent-encoded (a link inside another link's query).
+URL_MAX_CHARS = 8192
+_SECRET_PARAM_RE = re.compile(
+    r"((?:;jsessionid|(?:[?&#]|%3F|%26|%23)"
+    r"(?:[\w.\-]{0,40}(?:token|secret|passwo?r?d|signature|session|credential|api[_-]?key)[\w.\-]{0,40}"
+    r"|[\w.\-]{0,40}(?:code|key|auth|ticket|verifier|assertion|sid|sig|pwd|otp|jwt)"
+    r"|authorization|SAMLResponse|SAMLRequest))"
+    r"(?:=|%3D))"
+    r"(?:(?!%26|%23)[^&#;\s()\[\]\"'<>])+",
+    re.IGNORECASE,
+)
+_URL_USERINFO_RE = re.compile(r"(https?://)[^/?#\s@()\[\]]+@", re.IGNORECASE)
+
+
+def redact_urls(text: str) -> str:
+    """`text` with sign-in values in its web addresses replaced by REDACTED."""
+    return _SECRET_PARAM_RE.sub(r"\1REDACTED", _URL_USERINFO_RE.sub(r"\1", text))
+
+
+# Reads the rendered page as Markdown. Form fields and editable areas are
+# skipped whole, so nothing typed into the page is ever part of the text.
+_MARKDOWN_SCRIPT = r"""(function (scope, maxChars) {
+  var SKIP = /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|HEAD|INPUT|TEXTAREA|SELECT|OPTION|DATALIST|SVG|CANVAS|VIDEO|AUDIO|IFRAME|FRAME|OBJECT|EMBED|METER|PROGRESS)$/i;
+  var pres = [];
+  function shown(el) {
+    var style = getComputedStyle(el);
+    return style.display !== 'none' && style.visibility !== 'hidden' && style.visibility !== 'collapse';
+  }
+  function boxed(el) {
+    var box = el.getBoundingClientRect();
+    return shown(el) && box.width >= 20 && box.height >= 20;
+  }
+  function skipped(el) {
+    return SKIP.test(el.tagName) || el.isContentEditable || /^(textbox|searchbox|combobox|spinbutton)$/i.test(el.getAttribute('role') || '');
+  }
+  function text(value) {
+    return value.replace(/[\uE000\uE001\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '').replace(/\s+/g, ' ').replace(/[\\`*\[\]<]/g, '\\$&');
+  }
+  function children(node) {
+    if (node.tagName === 'SLOT' && node.assignedNodes().length) return Array.from(node.assignedNodes());
+    return Array.from((node.shadowRoot || node).childNodes);
+  }
+  function inside(node) { return children(node).map(walk).join(''); }
+  function flat(value) { return value.replace(/\s+/g, ' ').trim(); }
+  function block(value) { return '\n\n' + value.trim() + '\n\n'; }
+  function tidy(value) { return value.replace(/[ \t]*\n[ \t]*/g, '\n').replace(/\n{3,}/g, '\n\n').trim(); }
+  function wrap(mark, value) {
+    var parts = /^(\s*)([\s\S]*?)(\s*)$/.exec(value);
+    return !parts[2] || parts[2].indexOf('\n') !== -1 ? value : parts[1] + mark + parts[2] + mark + parts[3];
+  }
+  function address(value) {
+    try {
+      var url = new URL(value, document.baseURI);
+      return /^https?:$/.test(url.protocol) ? url.href.replace(/\(/g, '%28').replace(/\)/g, '%29') : '';
+    } catch (e) { return ''; }
+  }
+  function prefixed(value, first, rest) {
+    return value.split('\n').map(function (line, i) { return i === 0 ? first + line : line ? rest + line : rest.trimEnd(); }).join('\n');
+  }
+  // tidy() drops the indent of nested lists, so a finished list or quote is
+  // kept aside whole, as preformatted text is, and put back at the end.
+  function keep(value) { pres.push(value); return '\uE000' + (pres.length - 1) + '\uE001'; }
+  function list(el) {
+    var number = el.tagName === 'OL' ? (el.start || 1) : 0;
+    var lines = [];
+    children(el).forEach(function (item) {
+      if (item.nodeType !== 1 || skipped(item) || !shown(item)) return;
+      var content = tidy(inside(item)).replace(/\n\n(?=\uE000)/g, '\n');
+      if (!content) return;
+      var mark = number ? number++ + '. ' : '- ';
+      lines.push(prefixed(restore(content), mark, ' '.repeat(mark.length)));
+    });
+    return lines.length ? block(keep(lines.join('\n'))) : '';
+  }
+  function table(el) {
+    var rows = Array.from(el.rows).filter(shown);
+    var width = Math.max.apply(null, [0].concat(rows.map(function (row) { return row.cells.length; })));
+    // One column, or a table in a table, is page layout and not data.
+    if (width < 2 || el.querySelector('table')) {
+      return rows.map(function (row) { return Array.from(row.cells).map(function (cell) { return block(inside(cell)); }).join(''); }).join('');
+    }
+    var lines = rows.map(function (row) {
+      var cells = Array.from(row.cells).map(function (cell) { return flat(restore(tidy(inside(cell)))).replace(/\|/g, '\\|'); });
+      while (cells.length < width) cells.push('');
+      return '| ' + cells.join(' | ') + ' |';
+    });
+    lines.splice(1, 0, '|' + ' --- |'.repeat(width));
+    var caption = el.caption ? flat(inside(el.caption)) : '';
+    return (caption ? block(caption) : '') + block(keep(lines.join('\n')));
+  }
+  function pre(el) {
+    var value = (el.innerText || '').replace(/[\uE000\uE001]/g, '').replace(/\n+$/, '');
+    if (!value.trim()) return '';
+    var longest = Math.max.apply(null, [2].concat((value.match(/`+/g) || []).map(function (run) { return run.length; })));
+    var fence = '`'.repeat(longest + 1);
+    var code = el.querySelector('code[class*="language-"]') || el;
+    var language = (/(?:^|\s)language-([\w+#.-]+)/.exec(code.getAttribute('class') || '') || ['', ''])[1];
+    return block(keep(fence + language + '\n' + value + '\n' + fence));
+  }
+  function walk(node) {
+    if (node.nodeType === 3) return node.parentElement && !shown(node.parentElement) ? '' : text(node.data);
+    if (node.nodeType !== 1 || skipped(node)) return '';
+    var style = getComputedStyle(node);
+    if (style.display === 'none') return '';
+    var tag = node.tagName;
+    if (tag === 'BR') return '\n';
+    if (tag === 'HR') return block('---');
+    if (tag === 'PRE') return shown(node) && !node.querySelector('input,textarea,[contenteditable]') ? pre(node) : block(inside(node));
+    if (tag === 'IMG') {
+      var alt = flat(text(node.alt || '')), src = address(node.currentSrc || node.src);
+      return alt && src && shown(node) ? '![' + alt + '](' + src + ')' : '';
+    }
+    if (tag === 'UL' || tag === 'OL') return list(node);
+    if (tag === 'TABLE') return table(node);
+    var content = inside(node);
+    if (!content.trim()) return content ? ' ' : '';
+    if (/^H[1-6]$/.test(tag)) return block('#'.repeat(Number(tag[1])) + ' ' + flat(content));
+    if (tag === 'BLOCKQUOTE') return block(keep(prefixed(restore(tidy(content)), '> ', '> ')));
+    if (tag === 'DT' || tag === 'SUMMARY') return block(wrap('**', flat(content)));
+    if (tag === 'A') {
+      var href = node.getAttribute('href') ? address(node.getAttribute('href')) : '';
+      var label = flat(content);
+      return href && label.indexOf('\uE000') === -1 ? (/^\s/.test(content) ? ' ' : '') + '[' + label + '](' + href + ')' + (/\s$/.test(content) ? ' ' : '') : content;
+    }
+    if (tag === 'STRONG' || tag === 'B') return wrap('**', content);
+    if (tag === 'EM' || tag === 'I') return wrap('*', content);
+    if (tag === 'DEL' || tag === 'S') return wrap('~~', content);
+    if (tag === 'CODE' || tag === 'KBD' || tag === 'SAMP') {
+      var code = flat((node.textContent || '').replace(/[\uE000\uE001]/g, ''));
+      return code && code.indexOf('`') === -1 && !node.querySelector('*') ? '`' + code + '`' : content;
+    }
+    if (/^(inline|contents|ruby)/.test(style.display)) return style.display === 'inline' || style.display === 'contents' ? content : ' ' + content + ' ';
+    return block(content);
+  }
+  function restore(value) {
+    // What is kept was restored before it was kept, except preformatted text.
+    return value.replace(/\uE000(\d+)\uE001/g, function (_all, index) { return pres[Number(index)]; });
+  }
+  var root = document.body || document.documentElement;
+  var used = 'page';
+  if (scope === 'main') {
+    var mains = Array.from(document.querySelectorAll('main, [role="main"]')).filter(boxed);
+    if (mains.length === 1 && (mains[0].innerText || '').trim().length >= 200) { root = mains[0]; used = 'main'; }
+  }
+  var markdown = root ? restore(tidy(walk(root))).toWellFormed() : '';
+  var entry = performance.getEntriesByType('navigation')[0];
+  return {
+    markdown: markdown.slice(0, maxChars).toWellFormed(),
+    meta: {
+      title: (document.title || '').slice(0, 300).toWellFormed(),
+      url: location.href,
+      status: entry && entry.responseStatus || 0,
+      scope: used,
+      chars: markdown.length,
+      signIn: Array.from(document.querySelectorAll('input[type=password]')).some(shown),
+      frames: Array.from(document.querySelectorAll('iframe')).filter(boxed).map(function (frame) { return frame.src.slice(0, 500); }).slice(0, 20)
+    }
+  };
+})"""
+
+_MARKDOWN_PIECE = """function (start, size) {
+  var end = Math.min(start + size, this.markdown.length);
+  var last = this.markdown.charCodeAt(end - 1);
+  if (end < this.markdown.length && last >= 0xD800 && last <= 0xDBFF) end += 1;
+  return { text: this.markdown.slice(start, end), next: end, done: end >= this.markdown.length };
+}"""
+
+
+def _page_script_failed(result: dict[str, Any]) -> bool:
+    return _is_record(result.get("exceptionDetails"))
+
+
+def page_markdown(bridge: Bridge, view_id: str, scope: str) -> dict[str, Any]:
+    """The page's text as Markdown, plus title, url, status and what else is on it."""
+    try:
+        result = _cdp(
+            bridge,
+            view_id,
+            "Runtime.evaluate",
+            {
+                "expression": f"{_MARKDOWN_SCRIPT}({json.dumps(scope)}, {MARKDOWN_PAGE_MAX_CHARS})",
+                "returnByValue": False,
+                "timeout": MARKDOWN_SCRIPT_TIMEOUT_MS,
+            },
+        )
+        remote = result.get("result")
+        object_id = remote.get("objectId") if _is_record(remote) else None
+        if _page_script_failed(result) or not isinstance(object_id, str):
+            raise ToolError("PAGE_NOT_READABLE", "The page's text could not be read.")
+
+        def call(function: str, *values: Any) -> dict[str, Any]:
+            answer = _cdp(
+                bridge,
+                view_id,
+                "Runtime.callFunctionOn",
+                {
+                    "objectId": object_id,
+                    "functionDeclaration": function,
+                    "arguments": [{"value": value} for value in values],
+                    "returnByValue": True,
+                },
+            )
+            value = answer.get("result", {}).get("value") if _is_record(answer.get("result")) else None
+            if _page_script_failed(answer) or not _is_record(value):
+                raise ToolError("PAGE_NOT_READABLE", "The page changed while it was read; try again.")
+            return value
+
+        meta = call("function () { return this.meta; }")
+        pieces: list[str] = []
+        start = 0
+        # The page can change what its script answers, so the size is held here too.
+        while start < MARKDOWN_PAGE_MAX_CHARS:
+            piece = call(_MARKDOWN_PIECE, start, MARKDOWN_PIECE_CHARS)
+            pieces.append(str(piece.get("text", ""))[: MARKDOWN_PIECE_CHARS + 1])
+            following = piece.get("next")
+            if piece.get("done") is True:
+                break
+            if not isinstance(following, int) or not MARKDOWN_PIECE_CHARS <= following - start <= MARKDOWN_PIECE_CHARS + 1:
+                raise ToolError("PAGE_NOT_READABLE", "The page changed while it was read; try again.")
+            start = following
+    except BridgeFailure as failure:
+        if failure.code == "CAPABILITY_DENIED":
+            raise ToolError(
+                "PAGE_NOT_READABLE",
+                "Navide does not let this page be read now. After a saved sign-in was filled, reading resumes once a new page loads.",
+            ) from None
+        if failure.code == "CDP_ERROR":
+            raise ToolError("PAGE_NOT_READABLE", failure.message or "The page's text could not be read.") from None
+        raise
+    chars = meta.get("chars")
+    markdown = "".join(pieces)
+    return {
+        "title": redact_urls(str(meta.get("title") or "")[:300]),
+        "url": str(meta.get("url") or ""),
+        "status": meta.get("status") if isinstance(meta.get("status"), int) else 0,
+        "scope": "main" if meta.get("scope") == "main" else "page",
+        "signIn": meta.get("signIn") is True,
+        "frames": [frame for frame in meta.get("frames") or [] if isinstance(frame, str)],
+        "cut": isinstance(chars, int) and chars > MARKDOWN_PAGE_MAX_CHARS,
+        "markdown": redact_urls(markdown),
+    }
+
+
+def _markdown_scope(arguments: dict[str, Any]) -> str:
+    scope = arguments.get("scope", "main")
+    if scope not in MARKDOWN_SCOPES:
+        raise ToolError("INVALID_ARGUMENT", "scope must be main or page.")
+    return scope
+
+
+def _max_chars(arguments: dict[str, Any]) -> int:
+    value = arguments.get("maxChars", MARKDOWN_DEFAULT_CHARS)
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise ToolError("INVALID_ARGUMENT", "maxChars must be a positive integer.")
+    return min(value, MARKDOWN_MAX_CHARS)
+
+
+def _offset(arguments: dict[str, Any]) -> int:
+    value = arguments.get("offset", 0)
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise ToolError("INVALID_ARGUMENT", "offset must be a non-negative integer.")
+    return value
+
+
+def _json_bytes(text: str) -> int:
+    return len(json.dumps(text, ensure_ascii=False).encode("utf-8"))
+
+
+def _text_part(page: dict[str, Any], offset: int, limit: int) -> dict[str, Any]:
+    """`limit` characters of the page's text from `offset`, and where the rest starts."""
+    text = page["markdown"]
+    part = text[offset : offset + limit]
+    end = min(offset, len(text)) + len(part)
+    value: dict[str, Any] = {"markdown": part, "offset": offset, "chars": len(text), "truncated": end < len(text) or page["cut"]}
+    if end < len(text):
+        value["nextOffset"] = end
+    return value
+
+
+def markdown(bridge: Bridge, view_id: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    scope = _markdown_scope(arguments)
+    limit = _max_chars(arguments)
+    offset = _offset(arguments)
+    view = _find_view(bridge, view_id)
+    if view is not None and _is_record(view.get("dialog")):
+        raise ToolError("DIALOG_OPEN", "A page dialog is open; answer it with browser_dialog first.")
+    page = page_markdown(bridge, view_id, scope)
+    return {
+        "url": redact_urls(page["url"])[:URL_MAX_CHARS],
+        "title": page["title"],
+        "scope": page["scope"],
+        **_text_part(page, offset, limit),
+    }
+
+
+# Proxy tools answer every name with an address from here, public sites included.
+_PROXY_NETWORK = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _private_host(url: str) -> bool:
+    """Whether the address is on this computer or its own network.
+
+    A name is looked up; one that cannot be is left to the browser to report.
+    """
+    try:
+        # A browser reads a backslash as a slash; urlsplit does not.
+        host = (urllib.parse.urlsplit(url.replace("\\", "/")).hostname or "")
+        host = unicodedata.normalize("NFKC", urllib.parse.unquote(host)).replace("\u3002", ".").rstrip(".").lower()
+    except ValueError:
+        return True
+    if not host or re.search(r"[\s%/?#@\\]", host):
+        return True
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+        return True
+    try:
+        found = {str(item[4][0]).split("%")[0] for item in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)}
+    except UnicodeError:
+        return True
+    except OSError:
+        return False
+    # Written as a number, a proxy's address stands for no public site. As in a
+    # browser, a host whose last part is a number (0x included) is IPv4.
+    written = ":" in host or re.fullmatch(r"[0-9]+|0x[0-9a-f]*", host.rsplit(".", 1)[-1]) is not None
+    for text in found:
+        address = ipaddress.ip_address(text)
+        address = getattr(address, "ipv4_mapped", None) or address
+        if not address.is_global and (written or address.version != 4 or address not in _PROXY_NETWORK):
+            return True
+    return False
+
+
+def available_memory() -> int | None:
+    """Bytes of memory the system can still give out, or None when unknown."""
+    try:
+        if sys.platform == "darwin":
+            libc = ctypes.CDLL(None)
+
+            def sysctl(name: bytes, kind: Any) -> int:
+                value = kind()
+                size = ctypes.c_size_t(ctypes.sizeof(value))
+                if libc.sysctlbyname(name, ctypes.byref(value), ctypes.byref(size), None, ctypes.c_size_t(0)) != 0:
+                    raise OSError(name)
+                return int(value.value)
+
+            # The free percentage macOS itself bases memory pressure on.
+            return sysctl(b"hw.memsize", ctypes.c_uint64) * sysctl(b"kern.memorystatus_level", ctypes.c_int) // 100
+        if sys.platform == "win32":
+            class Status(ctypes.Structure):
+                _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [
+                    (name, ctypes.c_ulonglong) for name in ("total", "available", "a", "b", "c", "d", "e")
+                ]
+
+            status = Status()
+            status.length = ctypes.sizeof(Status)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):  # type: ignore[attr-defined]
+                return None
+            return int(status.available)
+        with open("/proc/meminfo", encoding="ascii") as file:
+            for line in file:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+
+def page_slots(available: int | None) -> int:
+    """How many pages may be open at once with this much memory available."""
+    if available is None:
+        return READ_PAGES_UNKNOWN_MEMORY
+    return max(1, min(READ_PAGES_AT_ONCE, (available - READ_PAGES_MEMORY_RESERVE) // READ_PAGES_MEMORY_EACH))
+
+
+class _PageFailure(Exception):
+    def __init__(self, reason: str, message: str, status: int | None = None):
+        super().__init__(message)
+        self.reason = reason
+        self.message = message
+        self.status = status
+
+
+def _private_address() -> _PageFailure:
+    return _PageFailure("private-address", "Addresses on this computer or its own network are not read in bulk; use browser_open.")
+
+
+def _failure_of(error: BaseException) -> _PageFailure:
+    if isinstance(error, _PageFailure):
+        return error
+    if isinstance(error, ToolError):
+        if error.code == "USER_IN_CONTROL" and error.reason == "permission":
+            return _PageFailure("permission", "The page asked for a permission only the user can grant; its tab stays open for them.")
+        if error.code == "USER_IN_CONTROL":
+            return _PageFailure("user-in-control", "The user took over this page; it stays open for them.")
+        return _PageFailure("not-readable", error.message)
+    if isinstance(error, BridgeFailure):
+        if error.code == "INVALID_ARGUMENT":
+            return _PageFailure("invalid-url", "Navide does not open this address.")
+        if error.code == "LIMIT_REACHED":
+            return _PageFailure("too-many-tabs", "Navide has no room for another browser tab now.")
+        return _PageFailure("not-readable", error.message or error.code)
+    _log(f"reading a page failed: {type(error).__name__}: {error}")
+    return _PageFailure("not-readable", "The page could not be read.")
+
+
+class _PageRead:
+    """One address of a browser_read_pages call, read in a tab of its own."""
+
+    def __init__(self, index: int, url: str):
+        self.index = index
+        self.url = url
+        self.view_id: str | None = None
+        self.deadline = 0.0
+        self.expired = False
+        self.page: dict[str, Any] | None = None
+        self.error: BaseException | None = None
+
+    def run(self, bridge: Bridge, space: str, scope: str) -> None:
+        if _private_host(self.url):
+            raise _private_address()
+        created = _call(bridge, "create", {"space": space})
+        view_id = created.get("viewId") if _is_record(created) else None
+        if not isinstance(view_id, str):
+            raise BridgeFailure("PROTOCOL_ERROR")
+        with _state_lock:
+            _reading_tabs.add(view_id)
+        self.view_id = view_id
+        if self.expired:
+            _close_reading_tabs(bridge, {view_id})
+            return
+        # Idle, not running: should this process die now, the Host's own
+        # clean-up of unused tabs takes the tab away.
+        _set_state(bridge, view_id, "idle", None)
+        navigated = _cdp(bridge, view_id, "Page.navigate", {"url": self.url})
+        if isinstance(navigated.get("errorText"), str) and navigated["errorText"]:
+            raise _PageFailure("navigation", navigated["errorText"])
+        wait_for_load(bridge, view_id, max_s=max(0.0, self.deadline - time.monotonic() - READ_PAGE_EXTRACT_S), sleep=self._sleep)
+        self._settle(bridge, view_id)
+        page = page_markdown(bridge, view_id, scope)
+        # A public address may have sent the tab on to a private one.
+        if _private_host(page["url"]):
+            raise _private_address()
+        status = page["status"]
+        short = len(page["markdown"]) < READ_PAGE_SHORT_CHARS
+        if UNUSUAL_TRAFFIC_RE.match(page["url"]) or (
+            (status >= 400 or short) and any(_verify_frame(frame) for frame in page["frames"])
+        ):
+            raise _PageFailure("verification", "The site asks for a human check first; open it with browser_open.")
+        if status >= 400:
+            raise _PageFailure("http-error", f"The site answered HTTP {status}.", status)
+        if not page["markdown"].strip():
+            raise _PageFailure("empty", "The page shows no text.")
+        self.page = page
+
+    def _sleep(self, seconds: float) -> None:
+        if self.expired:
+            # Its tab is closed: there is nothing left to wait for.
+            raise _PageFailure("not-read", "The page was given up on.")
+        time.sleep(seconds)
+
+    def _settle(self, bridge: Bridge, view_id: str) -> None:
+        """A page that draws itself with script fills in after loading: wait until its text stops growing."""
+        size = -1
+        for _ in range(READ_PAGE_SETTLE_POLLS):
+            now = _evaluate(bridge, view_id, "document.body ? document.body.textContent.length : 0")
+            if now == size and size > 0:
+                return
+            size = now if isinstance(now, int) else -1
+            time.sleep(READ_PAGE_SETTLE_POLL_S)
+
+
+def _user_is_driving(views: list[dict[str, Any]]) -> bool:
+    """The user controls a tab an agent opened. Navide lists this pane's tabs
+    and the shared ones, and its panel follows the tab this pane used last,
+    whatever Space that is in: opening or reading another one now would
+    replace the page they are in. A page being read that asked for a
+    permission is not the user driving, though Navide says they control it."""
+    aside = _set_aside(views)
+    held = [view for view in views if view.get("owner") == "agent" and view.get("control") == "user"]
+    asking = {
+        view.get("viewId")
+        for view in held
+        if view.get("state") == "need-action" and (view.get("viewId") in aside or view.get("openerViewId") in aside)
+    }
+    # A window such a page opens is given to the user with it.
+    return any(view.get("viewId") not in asking and view.get("openerViewId") not in asking for view in held)
+
+
+def _close_reading_tabs(bridge: Bridge, view_ids: set[str]) -> None:
+    """Close these tabs and the ones their pages opened; one the user took over stays."""
+    try:
+        views = _list_views(bridge)
+    except (BridgeFailure, ToolError):
+        views = []
+    wanted = set(view_ids)
+    grew = True
+    while grew:
+        more = {view["viewId"] for view in views if view.get("openerViewId") in wanted and isinstance(view.get("viewId"), str)}
+        grew = not more <= wanted
+        wanted |= more
+    for view_id in wanted:
+        left_open = asked = False
+        try:
+            _call(bridge, "close", {"viewId": view_id})
+        except ToolError as error:
+            asked = error.reason == "permission"
+        except BridgeFailure as failure:
+            # INVALID_ARGUMENT: already gone.
+            left_open = failure.code != "INVALID_ARGUMENT"
+        with _state_lock:
+            if asked:
+                _asked_tabs.add(view_id)
+            _reading_tabs.discard(view_id)
+            (_left_open_tabs.add if left_open else _left_open_tabs.discard)(view_id)
+
+
+def read_pages(
+    bridge: Bridge,
+    arguments: dict[str, Any],
+    pane: str | None,
+    *,
+    memory: Callable[[], int | None] = available_memory,
+    budget_s: float | None = None,
+    page_s: float | None = None,
+) -> dict[str, Any]:
+    """Read many addresses at once, each in a background tab closed afterwards."""
+    budget_s = READ_PAGES_BUDGET_S if budget_s is None else budget_s
+    page_s = READ_PAGE_MAX_S if page_s is None else page_s
+    urls = arguments.get("urls")
+    if not isinstance(urls, list) or not 1 <= len(urls) <= READ_PAGES_MAX_URLS:
+        raise ToolError("INVALID_ARGUMENT", f"urls must list 1 to {READ_PAGES_MAX_URLS} web addresses.")
+    scope = _markdown_scope(arguments)
+    limit = _max_chars(arguments)
+    offset = _offset(arguments)
+    if _user_is_driving(_list_views(bridge)):
+        raise _user_in_control(None)
+    with _state_lock:
+        left_open = set(_left_open_tabs)
+    if left_open:
+        _close_reading_tabs(bridge, left_open)
+
+    failures: dict[int, _PageFailure] = {}
+    waiting: list[_PageRead] = []
+    for index, url in enumerate(urls):
+        try:
+            waiting.append(_PageRead(index, _http_url(url)))
+            if _engine_host(url) is not None and _search_engine(url) is not None:
+                waiting.pop()
+                failures[index] = _PageFailure("search-page", "Search result pages are not read in bulk; use browser_open.")
+        except ToolError as error:
+            failures[index] = _PageFailure("invalid-url", error.message)
+
+    space = pane_space_name(pane) if pane else READ_PAGES_SPACE
+    pages: dict[int, dict[str, Any]] = {}
+    active: list[_PageRead] = []
+    done: queue.Queue[_PageRead] = queue.Queue()
+    end = time.monotonic() + budget_s
+    cap = READ_PAGES_AT_ONCE
+    most = 0
+    stop: _PageFailure | None = None
+    yielded = False
+    asked = 0
+
+    def work(read: _PageRead) -> None:
+        try:
+            read.run(bridge, space, scope)
+        except BaseException as error:  # noqa: BLE001 - reported per page
+            read.error = error
+        done.put(read)
+
+    def give_up(read: _PageRead, failure: _PageFailure) -> None:
+        # Closing the tab ends whatever command its reader is waiting on.
+        failures[read.index] = failure
+        read.expired = True
+        read.deadline = min(read.deadline, time.monotonic())
+        if read.view_id is not None:
+            _close_reading_tabs(bridge, {read.view_id})
+
+    def yield_to_user(views: list[dict[str, Any]]) -> None:
+        """The user took over a tab: every other page being read is closed, as
+        each command sent to one would move Navide's panel away from theirs."""
+        nonlocal stop, yielded
+        yielded = True
+        stop = _PageFailure("not-read", "The user took over a page of this pane; call again once they hand it back.")
+        taken = {view.get("viewId") for view in views if view.get("control") == "user"}
+        for read in active:
+            if not read.expired:
+                give_up(read, _failure_of(_user_in_control(None)) if read.view_id in taken else stop)
+
+    def settle(read: _PageRead) -> None:
+        nonlocal cap, stop, asked
+        if read not in active:
+            # Given up on before; its page is reported and its tab closed.
+            return
+        active.remove(read)
+        if read.view_id is not None:
+            _close_reading_tabs(bridge, {read.view_id})
+            asked += read.view_id in _asked_tabs
+            if asked >= READ_PAGES_MAX_ASKED and stop is None:
+                stop = _PageFailure("not-read", "Several pages asked for a permission and their tabs wait for the user; call again with the pages not read.")
+        if read.page is not None and not read.expired:
+            # Only the part asked for is kept: fifty whole pages could be large.
+            pages[read.index] = {
+                "url": redact_urls(read.page["url"])[:READ_PAGES_URL_CHARS],
+                "title": read.page["title"],
+                "scope": read.page["scope"],
+                **({"signIn": True} if read.page["signIn"] else {}),
+                **_text_part(read.page, offset, limit),
+            }
+            read.page = None
+            return
+        error = read.error
+        if isinstance(error, BridgeFailure) and error.code == "LIMIT_REACHED" and active:
+            # Full: go on with the tabs there are, and try this one again later.
+            cap = len(active)
+            waiting.insert(0, _PageRead(read.index, read.url))
+            return
+        if isinstance(error, BridgeFailure) and error.code in ("USER_CANCELLED", "BACKEND_UNAVAILABLE") and not read.expired:
+            stop = _PageFailure("not-read", "The call was cancelled.")
+        if read.index not in failures:
+            failures[read.index] = _failure_of(error or _PageFailure("timeout", "The page took too long."))
+        if isinstance(error, ToolError) and error.code == "USER_IN_CONTROL" and error.reason != "permission" and not yielded:
+            yield_to_user(_list_views(bridge))
+
+    next_look = 0.0
+    try:
+        while active or waiting:
+            now = time.monotonic()
+            dialogs: set[Any] = set()
+            if active and now >= next_look:
+                next_look = now + READ_PAGES_LOOK_S
+                views = _list_views(bridge)
+                dialogs = {view.get("viewId") for view in views if _is_record(view.get("dialog"))}
+                if not yielded and _user_is_driving(views):
+                    yield_to_user(views)
+            for read in active:
+                if read.expired:
+                    continue
+                if read.view_id is not None and read.view_id in dialogs:
+                    give_up(read, _PageFailure("dialog", "The page opened a dialog that needs an answer; open it with browser_open."))
+                elif now >= read.deadline:
+                    give_up(read, _PageFailure("timeout", "The page took too long."))
+            overdue = [read for read in active if read.expired and now >= read.deadline + READ_PAGE_GRACE_S]
+            for read in overdue:
+                # Its reader never came back; the page is already reported.
+                active.remove(read)
+            if waiting and stop is None and end - now < READ_PAGE_MIN_S:
+                stop = _PageFailure("not-read", "Time ran out before this page; call again with the pages not read.")
+            while waiting and stop is None and len(active) < min(cap, page_slots(memory())):
+                views = _list_views(bridge)
+                if _user_is_driving(views):
+                    yield_to_user(views)
+                    break
+                read = waiting.pop(0)
+                read.deadline = min(now + page_s, end)
+                active.append(read)
+                most = max(most, len(active))
+                threading.Thread(target=work, args=(read,), name="navide-browser-read", daemon=True).start()
+            if stop is not None:
+                for read in waiting:
+                    failures[read.index] = stop
+                waiting.clear()
+            if not active:
+                continue
+            try:
+                settle(done.get(timeout=READ_PAGES_POLL_S))
+            except queue.Empty:
+                pass
+    finally:
+        # Left early (the call was cancelled): no tab stays behind.
+        for read in active:
+            read.expired = True
+            if read.view_id is not None:
+                _close_reading_tabs(bridge, {read.view_id})
+
+    results: list[dict[str, Any]] = []
+    for index, url in enumerate(urls):
+        entry: dict[str, Any] = {"requested": redact_urls(str(url))[:READ_PAGES_URL_CHARS]}
+        page = pages.get(index)
+        if page is None:
+            failure = failures[index]
+            entry.update(ok=False, reason=failure.reason, message=failure.message)
+            if failure.status is not None:
+                entry["status"] = failure.status
+        else:
+            entry.update(ok=True, **{**page, "markdown": ""})
+        results.append(entry)
+    left = READ_PAGES_RESULT_BYTES - len(json.dumps(results, ensure_ascii=False).encode("utf-8"))
+    for index, page in sorted(pages.items()):
+        text = page["markdown"]
+        if _json_bytes(text) > left:
+            while text and _json_bytes(text) > left:
+                text = text[: len(text) // 2]
+            results[index].update(truncated=True, nextOffset=offset + len(text))
+        left -= _json_bytes(text) if text else 0
+        results[index]["markdown"] = text
+    read_count = sum(1 for entry in results if entry["ok"])
+    return {"read": read_count, "failed": len(results) - read_count, "atOnce": most, "pages": results}
+
+
 # Agent tool method -> the Host's password-vault operation on the web port.
 CREDENTIAL_OPERATIONS = {
     "browser.credentials": "credentials",
@@ -1872,6 +2635,11 @@ def run_tool(
         elif name == "browser.cdp":
             view_id = _resolve_tab(bridge, arguments, pane)
             value = {"viewId": view_id, **raw_cdp(bridge, view_id, arguments)}
+        elif name == "browser.markdown":
+            view_id = _resolve_tab(bridge, arguments, pane)
+            value = {"viewId": view_id, **markdown(bridge, view_id, arguments)}
+        elif name == "browser.pages.read":
+            value = read_pages(bridge, arguments, pane)
         elif name in CREDENTIAL_OPERATIONS:
             view_id = _resolve_tab(bridge, arguments, pane)
             value = credential_call(bridge, view_id, name, arguments)
@@ -1903,6 +2671,8 @@ TOOL_METHODS = frozenset(
         "browser.upload",
         "browser.takeover",
         "browser.cdp",
+        "browser.markdown",
+        "browser.pages.read",
         *CREDENTIAL_OPERATIONS,
     }
 )

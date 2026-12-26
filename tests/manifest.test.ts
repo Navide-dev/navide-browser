@@ -17,7 +17,7 @@ describe('Navide Browser source manifest', () => {
     const raw = JSON.parse(readFileSync(`${sourceDir}/manifest.json`, 'utf8')) as Record<string, unknown>
     const parsed = parseManifestV2(raw)
     expect(parsed.id).toBe('navide.browser')
-    expect(parsed.version).toBe('1.2.0')
+    expect(parsed.version).toBe('1.3.0')
     // The credential tools need the Host's vault (Navide 0.2.58): older Hosts
     // must not be offered this version.
     expect(parsed.engines?.navide).toBe('>=0.2.58')
