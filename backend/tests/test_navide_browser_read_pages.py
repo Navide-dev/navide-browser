@@ -102,6 +102,7 @@ def view(view_id: str, space: str = SPACE, owner: str = "agent", **extra: Any) -
 
 def names(_host: str, *_args: Any, **_kwargs: Any) -> list[Any]:
     known = {"intra.example": "10.0.0.7", "proxied.example": "198.18.0.9", "127.1": "127.0.0.1", "198.0x12.0.9": "198.18.0.9", "0xc6120009": "198.18.0.9", "[::1]": "::1"}
+    _host.encode("idna")  # as the real lookup: a name that cannot be written raises UnicodeError
     if _host in {"nowhere.example", "999.1.1.1"}:
         raise socket.gaierror
     return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (known.get(_host, _host if _host[0].isdigit() or ":" in _host else "93.184.216.34"), 0))]
