@@ -102,7 +102,7 @@ def view(view_id: str, space: str = SPACE, owner: str = "agent", **extra: Any) -
 
 def names(_host: str, *_args: Any, **_kwargs: Any) -> list[Any]:
     known = {"intra.example": "10.0.0.7", "proxied.example": "198.18.0.9", "127.1": "127.0.0.1", "198.0x12.0.9": "198.18.0.9", "0xc6120009": "198.18.0.9", "[::1]": "::1"}
-    if _host == "nowhere.example":
+    if _host in {"nowhere.example", "999.1.1.1"}:
         raise socket.gaierror
     return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (known.get(_host, _host if _host[0].isdigit() or ":" in _host else "93.184.216.34"), 0))]
 
@@ -179,7 +179,7 @@ def test_each_failure_has_its_reason() -> None:
 @pytest.mark.parametrize("url", [
     "http://localhost:3000/", "http://app.localhost/", "http://printer.local/", "http://127.0.0.1/", "http://127.1/", "http://192.168.1.1/",
     "http://169.254.169.254/latest/meta-data", "http://100.64.0.1/", "http://[::1]/", "http://[::ffff:10.0.0.1]/",
-    "http://%31%32%37.0.0.1/", "http://loc%61lhost/", "http://\uff11\uff12\uff17.0.0.1/", "http://a%2fb/", "http://198.18.0.9/", "http://[::ffff:198.18.0.9]/", "http://198.0x12.0.9/", "http://0xc6120009/", "http://" + "a" * 70 + "/", "https://intra.example/", "http://127.0.0.1\\@example.com/", "http://localhost./",
+    "http://%31%32%37.0.0.1/", "http://loc%61lhost/", "http://\uff11\uff12\uff17.0.0.1/", "http://a%2fb/", "http://198.18.0.9/", "http://[::ffff:198.18.0.9]/", "http://198.0x12.0.9/", "http://0xc6120009/", "http://" + "a" * 70 + "/", "https://intra.example/", "http://127.0.0.1\\@example.com/", "http://localhost./", "http://999.1.1.1/",
 ])
 def test_addresses_on_the_own_network_are_not_opened(url: str) -> None:
     site = Site()

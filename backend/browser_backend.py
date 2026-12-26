@@ -1905,20 +1905,23 @@ _MARKDOWN_SCRIPT = r"""(function (scope, maxChars) {
     });
     return lines.length ? block(keep(lines.join('\n'))) : '';
   }
+  // A row or cell is reached without walk(), so it is judged here.
+  function readable(el) { return shown(el) && !skipped(el); }
+  function held(el) { return readable(el) ? inside(el) : ''; }
   function table(el) {
-    var rows = Array.from(el.rows).filter(shown);
+    var rows = Array.from(el.rows).filter(function (row) { return readable(row) && shown(row.parentElement); });
     var width = Math.max.apply(null, [0].concat(rows.map(function (row) { return row.cells.length; })));
     // One column, or a table in a table, is page layout and not data.
     if (width < 2 || el.querySelector('table')) {
-      return rows.map(function (row) { return Array.from(row.cells).map(function (cell) { return block(inside(cell)); }).join(''); }).join('');
+      return rows.map(function (row) { return Array.from(row.cells).map(function (cell) { return block(held(cell)); }).join(''); }).join('');
     }
     var lines = rows.map(function (row) {
-      var cells = Array.from(row.cells).map(function (cell) { return flat(restore(tidy(inside(cell)))).replace(/\|/g, '\\|'); });
+      var cells = Array.from(row.cells).map(function (cell) { return flat(restore(tidy(held(cell)))).replace(/\|/g, '\\|'); });
       while (cells.length < width) cells.push('');
       return '| ' + cells.join(' | ') + ' |';
     });
     lines.splice(1, 0, '|' + ' --- |'.repeat(width));
-    var caption = el.caption ? flat(inside(el.caption)) : '';
+    var caption = el.caption ? flat(held(el.caption)) : '';
     return (caption ? block(caption) : '') + block(keep(lines.join('\n')));
   }
   function pre(el) {
@@ -2145,15 +2148,15 @@ def _private_host(url: str) -> bool:
         return True
     if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
         return True
+    # Written as a number, a proxy's address stands for no public site. As in a
+    # browser, a host whose last part is a number (0x included) is IPv4.
+    written = ":" in host or re.fullmatch(r"[0-9]+|0x[0-9a-f]*", host.rsplit(".", 1)[-1]) is not None
     try:
         found = {str(item[4][0]).split("%")[0] for item in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)}
     except UnicodeError:
         return True
     except OSError:
-        return False
-    # Written as a number, a proxy's address stands for no public site. As in a
-    # browser, a host whose last part is a number (0x included) is IPv4.
-    written = ":" in host or re.fullmatch(r"[0-9]+|0x[0-9a-f]*", host.rsplit(".", 1)[-1]) is not None
+        return written
     for text in found:
         address = ipaddress.ip_address(text)
         address = getattr(address, "ipv4_mapped", None) or address

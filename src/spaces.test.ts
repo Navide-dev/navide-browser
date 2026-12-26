@@ -253,7 +253,7 @@ describe('tabs and Spaces (0.2.35)', () => {
 })
 
 describe('manifest agent tools', () => {
-  it('keep the first sixteen tools and add the three sign-in tools (the contract check is backend/tests/test_navide_browser_tabs_tools.py)', () => {
+  it('keep the first sixteen tools and add the two reading and three sign-in tools (the contract check is backend/tests/test_navide_browser_tabs_tools.py)', () => {
     const names = manifest.backend.agentTools.map((tool) => tool.name)
     expect(names.slice(0, 8)).toEqual([
       'browser_list', 'browser_open', 'browser_snapshot', 'browser_act', 'browser_screenshot', 'browser_handoff',
@@ -263,7 +263,10 @@ describe('manifest agent tools', () => {
       'browser_close', 'browser_tabs', 'browser_evaluate', 'browser_wait', 'browser_dialog', 'browser_upload',
       'browser_take_over', 'browser_cdp',
     ])
-    expect(names.slice(16)).toEqual(['browser_credentials', 'browser_credential_request', 'browser_fill_credential'])
+    expect(names.slice(16)).toEqual([
+      'browser_markdown', 'browser_read_pages', 'browser_credentials', 'browser_credential_request',
+      'browser_fill_credential',
+    ])
     expect(manifest.backend.methods).toEqual(manifest.backend.agentTools.map((tool) => tool.method))
   })
 })
