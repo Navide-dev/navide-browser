@@ -62,6 +62,9 @@ class VerifyBridge:
                 "layout": {"nodeIndex": indexes, "bounds": bounds},
             }
             return {"result": {"documents": [document], "strings": strings}}
+        if method == "DOM.getBoxModel":
+            x, y, w, h = self.frames[params["backendNodeId"] - 2][1]
+            return {"result": {"model": {"content": [x, y, x + w, y, x + w, y + h, x, y + h], "width": w, "height": h}}}
         if method == "Input.dispatchMouseEvent" and params.get("type") == "mouseReleased" and self.on_click:
             self.on_click(self)
         return {"result": {}}

@@ -733,26 +733,57 @@ def wait_for_load(bridge: Bridge, view_id: str, *, max_s: float = LOAD_WAIT_MAX_
         sleep(LOAD_WAIT_POLL_S)
 
 
-def _viewport(bridge: Bridge, view_id: str) -> tuple[float, float, float, float]:
-    """Scroll position and size of the viewport; TypeError or ValueError when the page gives none.
+def _page_snapshot(bridge: Bridge, view_id: str) -> dict[str, Any]:
+    return _cdp(bridge, view_id, "DOMSnapshot.captureSnapshot", {"computedStyles": []})
 
-    Read without script (see wait_for_load) where the Host allows it; an
-    older Host refuses the method, and the page is asked as before.
+
+def _layout_box(captured: dict[str, Any], tag: str) -> tuple[int, list[float]] | None:
+    """Node index and box of the main document's first `tag` with a layout box."""
+    documents, strings = captured.get("documents"), captured.get("strings")
+    if not isinstance(documents, list) or not documents or not _is_record(documents[0]) or not isinstance(strings, list):
+        return None
+    names = (documents[0].get("nodes") or {}).get("nodeName") or []
+    layout = documents[0].get("layout") or {}
+    for node, box in zip(layout.get("nodeIndex") or [], layout.get("bounds") or []):
+        name = names[node] if isinstance(node, int) and 0 <= node < len(names) else None
+        if isinstance(name, int) and 0 <= name < len(strings) and strings[name] == tag and isinstance(box, list) and len(box) >= 4:
+            return node, [float(side) for side in box[:4]]
+    return None
+
+
+def _viewport(bridge: Bridge, view_id: str, captured: dict[str, Any]) -> tuple[float, float, float, float]:
+    """Scroll position and size of the viewport, in the units of the snapshot's
+    boxes: device pixels, twice the page's own on a high-density screen.
+
+    Read without script (see wait_for_load). A snapshot without a document box
+    has the page asked instead; TypeError or ValueError when it gives none.
     """
-    try:
-        box = _cdp(bridge, view_id, "Page.getLayoutMetrics").get("cssLayoutViewport")
-    except BridgeFailure as failure:
-        if failure.code != "CAPABILITY_DENIED":
-            raise
-        box = None
-    if _is_record(box):
-        sides = [box.get(key) for key in ("pageX", "pageY", "clientWidth", "clientHeight")]
-        if all(isinstance(side, (int, float)) for side in sides):
-            left, top, width, height = (float(side) for side in sides)
-            return left, top, width, height
+    box = _layout_box(captured, "#document")
+    if box is not None:
+        document = captured["documents"][0]
+        left, top = (float(document.get(key) or 0) for key in ("scrollOffsetX", "scrollOffsetY"))
+        return left, top, box[1][2], box[1][3]
     metrics = _evaluate(bridge, view_id, "JSON.stringify([scrollX, scrollY, innerWidth, innerHeight])")
     left, top, width, height = (float(item) for item in json.loads(metrics))
     return left, top, width, height
+
+
+def _viewport_center(bridge: Bridge, view_id: str) -> tuple[float, float]:
+    """The middle of the viewport in the page's own pixels, which input takes."""
+    captured = _page_snapshot(bridge, view_id)
+    root = _layout_box(captured, "HTML")
+    if root is not None:
+        node, box = root
+        model = _cdp(bridge, view_id, "DOM.getBoxModel", {
+            "backendNodeId": captured["documents"][0]["nodes"]["backendNodeId"][node],
+        }).get("model")
+        css_width = model.get("width") if _is_record(model) else None
+        if isinstance(css_width, (int, float)) and css_width > 0 and box[2] > 0:
+            _, _, width, height = _viewport(bridge, view_id, captured)
+            scale = box[2] / css_width
+            return width / scale / 2, height / scale / 2
+    size = json.loads(_evaluate(bridge, view_id, "JSON.stringify([innerWidth, innerHeight])"))
+    return float(size[0]) / 2, float(size[1]) / 2
 
 
 def _ax_text(field: Any) -> str:
@@ -765,13 +796,13 @@ def _ax_text(field: Any) -> str:
 
 def _viewport_nodes(bridge: Bridge, view_id: str) -> tuple[set[int], str]:
     """backendNodeIds whose layout box intersects the visible viewport, and the document URL."""
+    captured = _page_snapshot(bridge, view_id)
     try:
-        left, top, width, height = _viewport(bridge, view_id)
+        left, top, width, height = _viewport(bridge, view_id, captured)
     except (TypeError, ValueError):
         return set(), ""
     if width <= 0 or height <= 0:
         raise _not_rendered()
-    captured = _cdp(bridge, view_id, "DOMSnapshot.captureSnapshot", {"computedStyles": []})
     documents = captured.get("documents")
     if not isinstance(documents, list) or not documents or not _is_record(documents[0]):
         return set(), ""
@@ -1115,7 +1146,7 @@ def _verify_frame(src: str) -> list[tuple[str, str]]:
 
 
 def _verification(bridge: Bridge, view_id: str) -> dict[str, Any] | None:
-    """The verification on screen, if any: kind checkbox or challenge, and where.
+    """The verification on screen, if any: kind checkbox or challenge, and its iframe's node.
 
     Read from the Host's DOM snapshot, which reaches into shadow roots; the
     widget's own frame is another site, so only its iframe box is used.
@@ -1128,8 +1159,8 @@ def _read_verification(bridge: Bridge, view_id: str) -> tuple[dict[str, Any] | N
     """The verification on screen, if any, and whether the page is a full-page
     check; None when the page could not be read (it is being replaced)."""
     try:
-        left, top, width, height = _viewport(bridge, view_id)
-        captured = _cdp(bridge, view_id, "DOMSnapshot.captureSnapshot", {"computedStyles": []})
+        captured = _page_snapshot(bridge, view_id)
+        left, top, width, height = _viewport(bridge, view_id, captured)
     except (BridgeFailure, ToolError, TypeError, ValueError):
         return None
     documents = captured.get("documents")
@@ -1145,6 +1176,7 @@ def _read_verification(bridge: Bridge, view_id: str) -> tuple[dict[str, Any] | N
     nodes = document.get("nodes") or {}
     names = nodes.get("nodeName") or []
     attributes = nodes.get("attributes") or []
+    backend_ids = nodes.get("backendNodeId") or []
     layout = document.get("layout") or {}
     boxes = {
         index: bounds
@@ -1170,7 +1202,7 @@ def _read_verification(bridge: Bridge, view_id: str) -> tuple[dict[str, Any] | N
             continue
         for provider, kind in _verify_frame(src):
             if kind not in found:
-                found[kind] = {"kind": kind, "provider": provider, "x": x - left, "y": y - top, "w": w, "h": h}
+                found[kind] = {"kind": kind, "provider": provider, "node": backend_ids[index] if index < len(backend_ids) else None}
     result = found.get("challenge") or found.get("checkbox")
     if result is None:
         return ({"kind": "blocked", "url": url} if UNUSUAL_TRAFFIC_RE.match(url) else None), check_page
@@ -1203,6 +1235,19 @@ def _verification_note(view_id: str, found: dict[str, Any] | None) -> dict[str, 
     }
 
 
+def _checkbox_point(bridge: Bridge, view_id: str, node: Any) -> tuple[float, float]:
+    """Where the box to tick is, in the page's own pixels (the snapshot's are the screen's)."""
+    try:
+        box = _cdp(bridge, view_id, "DOM.getBoxModel", {"backendNodeId": node}).get("model")
+    except BridgeFailure:
+        box = None
+    quad = box.get("content") if _is_record(box) else None
+    if not isinstance(quad, list) or len(quad) < 8:
+        raise ToolError("NO_VERIFICATION", "The verification moved or went away; take a new browser_snapshot.")
+    left, right, top, bottom = min(quad[0::2]), max(quad[0::2]), min(quad[1::2]), max(quad[1::2])
+    return left + min(30.0, (right - left) / 2), (top + bottom) / 2
+
+
 def _verify(bridge: Bridge, view_id: str, sleep: Callable[[float], None]) -> dict[str, Any]:
     """Click a checkbox verification once, as a person would, then report what followed."""
     found = _verification(bridge, view_id)
@@ -1211,14 +1256,13 @@ def _verify(bridge: Bridge, view_id: str, sleep: Callable[[float], None]) -> dic
     if found["kind"] == "challenge":
         raise ToolError("NEEDS_USER", "This verification asks for pictures or a puzzle: call browser_handoff.")
     key = (view_id, found["url"])
+    x, y = _checkbox_point(bridge, view_id, found["node"])
     with _state_lock:
         if key in _verify_tries:
             raise ToolError("ALREADY_TRIED", "verify already tried once on this page: call browser_handoff.")
         if len(_verify_tries) > 200:
             _verify_tries.clear()
         _verify_tries.add(key)
-    x = found["x"] + min(30.0, found["w"] / 2)
-    y = found["y"] + found["h"] / 2
     _mouse(bridge, view_id, "mouseMoved", x, y)
     _mouse(bridge, view_id, "mousePressed", x, y, button="left", clickCount=1)
     _mouse(bridge, view_id, "mouseReleased", x, y, button="left", clickCount=1)
@@ -1332,9 +1376,8 @@ def act(
             x, y = _center(bridge, view_id, _backend_node(arguments.get("ref")))
         else:
             try:
-                _, _, width, height = _viewport(bridge, view_id)
-                x, y = width / 2, height / 2
-            except (TypeError, ValueError):
+                x, y = _viewport_center(bridge, view_id)
+            except (TypeError, ValueError, IndexError, KeyError):
                 x, y = 100.0, 100.0
         _mouse(bridge, view_id, "mouseWheel", x, y, deltaX=delta_x, deltaY=delta_y)
     elif action == "goto":
@@ -1457,7 +1500,7 @@ def _capture_screenshot(bridge: Bridge, view_id: str, quality: int) -> dict[str,
 def screenshot(bridge: Bridge, view_id: str) -> dict[str, Any]:
     # A 0x0 page never paints, and Page.captureScreenshot then never answers.
     try:
-        _, _, width, height = _viewport(bridge, view_id)
+        _, _, width, height = _viewport(bridge, view_id, _page_snapshot(bridge, view_id))
     except (TypeError, ValueError):
         width = height = 1.0
     if width <= 0 or height <= 0:

@@ -26,10 +26,15 @@ WIDGET, EMPTY, CHECK_PAGE, UNREADABLE = "widget", "empty", "check-page", "unread
 
 
 class Page:
-    """A fake Host. `pages` is what each DOM snapshot after a click shows; the last one stays."""
+    """A fake Host on a screen of `density` device pixels to one of the page's,
+    scrolled down 300. `pages` is what each DOM snapshot after a click shows;
+    the last one stays."""
 
-    def __init__(self, *, metrics: bool = True, loading: Any = False, control: str = "agent") -> None:
-        self.metrics = metrics
+    def __init__(self, *, density: int = 2, document_box: bool = True, loading: Any = False, control: str = "agent") -> None:
+        self.density = density
+        self.document_box = document_box
+        self.pressed: list[tuple[float, float]] = []
+        self.wheel: list[tuple[float, float]] = []
         self.loading = loading
         self.control = control
         self.shown = WIDGET
@@ -46,13 +51,16 @@ class Page:
         self.methods.append(method)
         if self.control == "user":
             raise browser.BridgeFailure("USER_IN_CONTROL", reason="manual_takeover")
-        if method == "Page.getLayoutMetrics":
-            if not self.metrics:
-                raise browser.BridgeFailure("CAPABILITY_DENIED")
-            return {"result": {"cssLayoutViewport": {"pageX": 0, "pageY": 0, "clientWidth": 1280, "clientHeight": 800}}}
+        params = arguments.get("params") or {}
+        if method == "DOM.getBoxModel":
+            # The page's own pixels, from the top of the viewport.
+            x, y, w, h = {2: (0, -300, 1280, 3000), 3: (100, 200, 300, 65)}[params["backendNodeId"]]
+            return {"result": {"model": {"content": [x, y, x + w, y, x + w, y + h, x, y + h], "width": w, "height": h}}}
+        if method == "Input.dispatchMouseEvent" and params["type"] in ("mousePressed", "mouseWheel"):
+            (self.pressed if params["type"] == "mousePressed" else self.wheel).append((params["x"], params["y"]))
         if method == "Runtime.evaluate":
             ready = arguments["params"]["expression"] == "document.readyState"
-            return {"result": {"result": {"value": "complete" if ready else json.dumps([0, 0, 1280, 800])}}}
+            return {"result": {"result": {"value": "complete" if ready else json.dumps([0, 300, 1280, 800])}}}
         if method == "Input.dispatchMouseEvent" and arguments["params"]["type"] == "mouseReleased":
             self.clicked = True
         if method == "Page.captureScreenshot":
@@ -62,18 +70,20 @@ class Page:
                 self.shown = self.pages.pop(0)
             if self.shown == UNREADABLE:
                 raise browser.BridgeFailure("CDP_ERROR")
-            strings = [URL, "DIV", "IFRAME", "SCRIPT", "src", TURNSTILE, CHECK_SCRIPT]
-            names, attributes = [1], [[]]
+            strings = [URL, "#document" if self.document_box else "DIV", "HTML", "IFRAME", "SCRIPT", "src", TURNSTILE, CHECK_SCRIPT, "P"]
+            # Boxes are in device pixels, from the top of the document.
+            rows: list[tuple[int, list[int], list[int]]] = [(1, [], [0, 0, 1280, 800]), (2, [], [0, 0, 1280, 3000])]
             if self.shown == WIDGET:
-                names.append(2)
-                attributes.append([4, 5])
+                rows.append((3, [5, 6], [100, 500, 300, 65]))
             if self.shown in (WIDGET, CHECK_PAGE):
-                names.append(3)
-                attributes.append([4, 6])
+                rows.append((4, [5, 7], [0, 0, 0, 0]))
+            rows.append((8, [], [900, 1000, 100, 20]))
             return {"result": {"strings": strings, "documents": [{
-                "documentURL": 0,
-                "nodes": {"nodeName": names, "attributes": attributes, "backendNodeId": list(range(1, len(names) + 1))},
-                "layout": {"nodeIndex": [0, 1][: len(names)], "bounds": [[0, 0, 1280, 800], [100, 200, 300, 65]][: len(names)]},
+                "documentURL": 0, "scrollOffsetX": 0, "scrollOffsetY": 300 * self.density,
+                "nodes": {"nodeName": [row[0] for row in rows], "attributes": [row[1] for row in rows],
+                          "backendNodeId": list(range(1, len(rows) + 1))},
+                "layout": {"nodeIndex": list(range(len(rows))),
+                           "bounds": [[side * self.density for side in row[2]] for row in rows]},
             }]}}
         return {"result": {}}
 
@@ -113,14 +123,28 @@ def test_reading_and_driving_a_page_runs_no_script_in_it(read: Callable[[Page], 
 
 
 @pytest.mark.parametrize("read", READS)
-def test_an_app_without_the_method_or_the_loading_state_still_works(read: Callable[[Page], dict[str, Any]]) -> None:
-    assert read(Page(metrics=False, loading=None))["ok"] is True
+def test_an_app_that_does_not_give_the_loading_state_or_the_document_box_still_works(read: Callable[[Page], dict[str, Any]]) -> None:
+    assert read(Page(density=1, document_box=False, loading=None))["ok"] is True
 
 
-def test_an_older_app_gives_the_same_snapshot_and_verification() -> None:
-    new = browser.run_tool("browser.snapshot", {"space": "s"}, Page(), None)
-    old = browser.run_tool("browser.snapshot", {"space": "s"}, Page(metrics=False, loading=None), None)
-    assert new == old and new["verification"]["kind"] == "checkbox"
+@pytest.mark.parametrize("density", [1, 2, 3])
+def test_the_checkbox_is_clicked_where_it_is_on_any_screen(density: int) -> None:
+    page = Page(density=density)
+    _act(page, action="verify")
+    assert page.pressed == [(130.0, 232.5)]
+
+
+@pytest.mark.parametrize("density", [1, 2, 3])
+def test_everything_on_screen_counts_as_on_screen_on_any_screen(density: int) -> None:
+    visible, _ = browser._viewport_nodes(Page(density=density), "v1")  # noqa: SLF001
+    assert visible == {1, 2, 3, 5}  # the last one is in the lower right part
+
+
+@pytest.mark.parametrize("density", [1, 2, 3])
+def test_a_scroll_without_a_ref_happens_in_the_middle_of_the_page(density: int) -> None:
+    page = Page(density=density)
+    _act(page, action="scroll")
+    assert page.wheel == [(640.0, 400.0)]
 
 
 def test_waiting_follows_the_loading_state() -> None:
