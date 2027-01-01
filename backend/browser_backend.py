@@ -118,6 +118,9 @@ HOST_CDP_METHODS = (
 )
 LOAD_WAIT_MAX_S = 15.0
 LOAD_WAIT_POLL_S = 0.2
+# Navide says whether a page is loading. A page whose frames keep loading (an
+# advert) may be complete all the same: after this long the page is asked.
+LOAD_WAIT_ASK_PAGE_S = 3.0
 ACT_ACTIONS = ("click", "fill", "press", "select", "hover", "scroll", "goto", "back", "verify")
 # Verification widgets, recognised by their iframe address: https, the
 # provider's own host, then the path (and, for hCaptcha, the frame name). A
@@ -131,7 +134,12 @@ VERIFY_FRAMES = (
 )
 VERIFY_MIN_FRAME_PX = 20
 VERIFY_SETTLE_S = 6.0
-VERIFY_POLL_S = 0.5
+VERIFY_POLL_S = 1.5
+# Reads in a row without the verification before it counts as passed: a page
+# that starts its check over has none for a moment either.
+VERIFY_GONE_READS = 2
+# Cloudflare's full-page check loads this script; its checkbox comes later.
+CHECK_PAGE_SCRIPT = "/orchestrate/chl_page/"
 UNUSUAL_TRAFFIC_RE = re.compile(r"^https://(?:www\.)?google\.[a-z.]+/sorry/", re.IGNORECASE)
 # Search engines get at most one search every SEARCH_MIN_INTERVAL_S seconds
 # and SEARCH_MAX_PER_MINUTE a minute, per engine, across every pane.
@@ -698,11 +706,24 @@ def _evaluate(bridge: Bridge, view_id: str, expression: str) -> Any:
 
 
 def wait_for_load(bridge: Bridge, view_id: str, *, max_s: float = LOAD_WAIT_MAX_S, sleep: Callable[[float], None] = time.sleep) -> bool:
-    """Poll document.readyState until it is complete; False when the page never settled."""
-    deadline = time.monotonic() + max_s
+    """Poll until the page has loaded; False when it never settled.
+
+    Navide's own loading state comes first: script run in the page makes
+    Navide reload it when it is handed to the user, which starts a
+    verification over.
+    """
+    started = time.monotonic()
+    deadline = started + max_s
     while True:
         try:
-            if _evaluate(bridge, view_id, "document.readyState") == "complete":
+            view = _find_view(bridge, view_id) or {}
+            loading = view.get("loading") if view.get("control") == "agent" else None
+            if loading is False:
+                return True
+            # Also when Navide does not say, or the user took over (the Host refuses then).
+            if (loading is None or time.monotonic() - started >= LOAD_WAIT_ASK_PAGE_S) and (
+                _evaluate(bridge, view_id, "document.readyState") == "complete"
+            ):
                 return True
         except BridgeFailure:
             # The execution context is torn down mid-navigation; try again.
@@ -710,6 +731,28 @@ def wait_for_load(bridge: Bridge, view_id: str, *, max_s: float = LOAD_WAIT_MAX_
         if time.monotonic() >= deadline:
             return False
         sleep(LOAD_WAIT_POLL_S)
+
+
+def _viewport(bridge: Bridge, view_id: str) -> tuple[float, float, float, float]:
+    """Scroll position and size of the viewport; TypeError or ValueError when the page gives none.
+
+    Read without script (see wait_for_load) where the Host allows it; an
+    older Host refuses the method, and the page is asked as before.
+    """
+    try:
+        box = _cdp(bridge, view_id, "Page.getLayoutMetrics").get("cssLayoutViewport")
+    except BridgeFailure as failure:
+        if failure.code != "CAPABILITY_DENIED":
+            raise
+        box = None
+    if _is_record(box):
+        sides = [box.get(key) for key in ("pageX", "pageY", "clientWidth", "clientHeight")]
+        if all(isinstance(side, (int, float)) for side in sides):
+            left, top, width, height = (float(side) for side in sides)
+            return left, top, width, height
+    metrics = _evaluate(bridge, view_id, "JSON.stringify([scrollX, scrollY, innerWidth, innerHeight])")
+    left, top, width, height = (float(item) for item in json.loads(metrics))
+    return left, top, width, height
 
 
 def _ax_text(field: Any) -> str:
@@ -722,13 +765,8 @@ def _ax_text(field: Any) -> str:
 
 def _viewport_nodes(bridge: Bridge, view_id: str) -> tuple[set[int], str]:
     """backendNodeIds whose layout box intersects the visible viewport, and the document URL."""
-    metrics = _evaluate(
-        bridge,
-        view_id,
-        "JSON.stringify([scrollX, scrollY, innerWidth, innerHeight])",
-    )
     try:
-        left, top, width, height = (float(item) for item in json.loads(metrics))
+        left, top, width, height = _viewport(bridge, view_id)
     except (TypeError, ValueError):
         return set(), ""
     if width <= 0 or height <= 0:
@@ -1082,9 +1120,15 @@ def _verification(bridge: Bridge, view_id: str) -> dict[str, Any] | None:
     Read from the Host's DOM snapshot, which reaches into shadow roots; the
     widget's own frame is another site, so only its iframe box is used.
     """
+    read = _read_verification(bridge, view_id)
+    return None if read is None else read[0]
+
+
+def _read_verification(bridge: Bridge, view_id: str) -> tuple[dict[str, Any] | None, bool] | None:
+    """The verification on screen, if any, and whether the page is a full-page
+    check; None when the page could not be read (it is being replaced)."""
     try:
-        metrics = _evaluate(bridge, view_id, "JSON.stringify([scrollX, scrollY, innerWidth, innerHeight])")
-        left, top, width, height = (float(item) for item in json.loads(metrics))
+        left, top, width, height = _viewport(bridge, view_id)
         captured = _cdp(bridge, view_id, "DOMSnapshot.captureSnapshot", {"computedStyles": []})
     except (BridgeFailure, ToolError, TypeError, ValueError):
         return None
@@ -1108,11 +1152,18 @@ def _verification(bridge: Bridge, view_id: str) -> dict[str, Any] | None:
         if isinstance(index, int) and isinstance(bounds, list) and len(bounds) >= 4
     }
     found: dict[str, dict[str, Any]] = {}
+    check_page = False
     for index, name in enumerate(names):
-        if text(name).upper() != "IFRAME" or index not in boxes or index >= len(attributes):
+        tag = text(name).upper()
+        if tag not in ("IFRAME", "SCRIPT") or index >= len(attributes):
             continue
         pairs = attributes[index] if isinstance(attributes[index], list) else []
         src = next((text(pairs[i + 1]) for i in range(0, len(pairs) - 1, 2) if text(pairs[i]) == "src"), "")
+        if tag == "SCRIPT":
+            check_page = check_page or CHECK_PAGE_SCRIPT in src
+            continue
+        if index not in boxes:
+            continue
         x, y, w, h = (float(item) for item in boxes[index][:4])
         on_screen = x < left + width and x + w > left and y < top + height and y + h > top
         if not on_screen or w < VERIFY_MIN_FRAME_PX or h < VERIFY_MIN_FRAME_PX:
@@ -1122,8 +1173,8 @@ def _verification(bridge: Bridge, view_id: str) -> dict[str, Any] | None:
                 found[kind] = {"kind": kind, "provider": provider, "x": x - left, "y": y - top, "w": w, "h": h}
     result = found.get("challenge") or found.get("checkbox")
     if result is None:
-        return {"kind": "blocked", "url": url} if UNUSUAL_TRAFFIC_RE.match(url) else None
-    return {**result, "url": url}
+        return ({"kind": "blocked", "url": url} if UNUSUAL_TRAFFIC_RE.match(url) else None), check_page
+    return {**result, "url": url}, check_page
 
 
 def _verification_note(view_id: str, found: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -1172,23 +1223,38 @@ def _verify(bridge: Bridge, view_id: str, sleep: Callable[[float], None]) -> dic
     _mouse(bridge, view_id, "mousePressed", x, y, button="left", clickCount=1)
     _mouse(bridge, view_id, "mouseReleased", x, y, button="left", clickCount=1)
     outcome = "unknown"
+    started_over = False
+    gone = 0
     waited = 0.0
-    while waited < VERIFY_SETTLE_S:
+    # One that goes away at the end of the wait still gets its second read.
+    while waited < VERIFY_SETTLE_S or 0 < gone < VERIFY_GONE_READS:
         sleep(VERIFY_POLL_S)
         waited += VERIFY_POLL_S
-        after = _verification(bridge, view_id)
-        if after is None or after["url"] != found["url"]:
-            outcome = "passed"
-            break
-        if after["kind"] == "challenge":
+        read = _read_verification(bridge, view_id)
+        if read is None:
+            # Mid-navigation: it says nothing about the verification.
+            gone = 0
+            continue
+        after, check_page = read
+        if after is not None and after["kind"] == "challenge":
             outcome = "challenge"
             break
+        if after is None and not check_page:
+            gone += 1
+            if gone >= VERIFY_GONE_READS:
+                outcome = "passed"
+                break
+            continue
+        started_over = started_over or gone > 0 or after is None or after["url"] != found["url"]
+        gone = 0
     nexts = {
         "passed": "The verification is gone; carry on.",
         "challenge": "It now asks for pictures or a puzzle: call browser_handoff.",
         "unknown": "Take a snapshot or screenshot: carry on if the box shows a check mark or the page moved on, "
         "otherwise call browser_handoff. Do not click it again.",
     }
+    if outcome == "unknown" and started_over:
+        nexts["unknown"] = "The verification started over: call browser_handoff. Do not click it again."
     return {"verification": outcome, "next": nexts[outcome]}
 
 
@@ -1238,7 +1304,8 @@ def act(
         if key.endswith("Enter"):
             # Enter in a search engine's box sends a search.
             try:
-                engine = _engine_host(_evaluate(bridge, view_id, "location.href"))
+                address = (_find_view(bridge, view_id) or {}).get("url")
+                engine = _engine_host(address or _evaluate(bridge, view_id, "location.href"))
             except BridgeFailure:
                 engine = None
             paced = _pace_search(engine, sleep)
@@ -1264,10 +1331,9 @@ def act(
         if arguments.get("ref") is not None:
             x, y = _center(bridge, view_id, _backend_node(arguments.get("ref")))
         else:
-            size = _evaluate(bridge, view_id, "JSON.stringify([innerWidth, innerHeight])")
             try:
-                width, height = json.loads(size)
-                x, y = float(width) / 2, float(height) / 2
+                _, _, width, height = _viewport(bridge, view_id)
+                x, y = width / 2, height / 2
             except (TypeError, ValueError):
                 x, y = 100.0, 100.0
         _mouse(bridge, view_id, "mouseWheel", x, y, deltaX=delta_x, deltaY=delta_y)
@@ -1391,8 +1457,7 @@ def _capture_screenshot(bridge: Bridge, view_id: str, quality: int) -> dict[str,
 def screenshot(bridge: Bridge, view_id: str) -> dict[str, Any]:
     # A 0x0 page never paints, and Page.captureScreenshot then never answers.
     try:
-        metrics = _evaluate(bridge, view_id, "JSON.stringify([scrollX, scrollY, innerWidth, innerHeight])")
-        _, _, width, height = (float(item) for item in json.loads(metrics))
+        _, _, width, height = _viewport(bridge, view_id)
     except (TypeError, ValueError):
         width = height = 1.0
     if width <= 0 or height <= 0:
