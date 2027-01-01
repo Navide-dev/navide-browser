@@ -763,27 +763,38 @@ def _viewport(bridge: Bridge, view_id: str, captured: dict[str, Any]) -> tuple[f
         document = captured["documents"][0]
         left, top = (float(document.get(key) or 0) for key in ("scrollOffsetX", "scrollOffsetY"))
         return left, top, box[1][2], box[1][3]
+    return _ask_viewport(bridge, view_id)
+
+
+def _ask_viewport(bridge: Bridge, view_id: str) -> tuple[float, float, float, float]:
     metrics = _evaluate(bridge, view_id, "JSON.stringify([scrollX, scrollY, innerWidth, innerHeight])")
     left, top, width, height = (float(item) for item in json.loads(metrics))
     return left, top, width, height
 
 
 def _viewport_center(bridge: Bridge, view_id: str) -> tuple[float, float]:
-    """The middle of the viewport in the page's own pixels, which input takes."""
-    captured = _page_snapshot(bridge, view_id)
-    root = _layout_box(captured, "HTML")
-    if root is not None:
-        node, box = root
-        model = _cdp(bridge, view_id, "DOM.getBoxModel", {
-            "backendNodeId": captured["documents"][0]["nodes"]["backendNodeId"][node],
-        }).get("model")
-        css_width = model.get("width") if _is_record(model) else None
-        if isinstance(css_width, (int, float)) and css_width > 0 and box[2] > 0:
-            _, _, width, height = _viewport(bridge, view_id, captured)
-            scale = box[2] / css_width
-            return width / scale / 2, height / scale / 2
-    size = json.loads(_evaluate(bridge, view_id, "JSON.stringify([innerWidth, innerHeight])"))
-    return float(size[0]) / 2, float(size[1]) / 2
+    """The middle of the viewport in the page's own pixels, which input takes.
+
+    The page is asked when its snapshot does not say: a big page's is over
+    what the Host passes on.
+    """
+    try:
+        captured = _page_snapshot(bridge, view_id)
+        root = _layout_box(captured, "HTML")
+        if root is not None:
+            node, box = root
+            model = _cdp(bridge, view_id, "DOM.getBoxModel", {
+                "backendNodeId": captured["documents"][0]["nodes"]["backendNodeId"][node],
+            }).get("model")
+            css_width = model.get("width") if _is_record(model) else None
+            if isinstance(css_width, (int, float)) and css_width > 0 and box[2] > 0:
+                _, _, width, height = _viewport(bridge, view_id, captured)
+                scale = box[2] / css_width
+                return width / scale / 2, height / scale / 2
+    except BridgeFailure:
+        pass
+    _, _, width, height = _ask_viewport(bridge, view_id)
+    return width / 2, height / 2
 
 
 def _ax_text(field: Any) -> str:
@@ -1151,17 +1162,25 @@ def _verification(bridge: Bridge, view_id: str) -> dict[str, Any] | None:
     Read from the Host's DOM snapshot, which reaches into shadow roots; the
     widget's own frame is another site, so only its iframe box is used.
     """
-    read = _read_verification(bridge, view_id)
+    try:
+        read = _read_verification(bridge, view_id)
+    except BridgeFailure:
+        return None
     return None if read is None else read[0]
 
 
 def _read_verification(bridge: Bridge, view_id: str) -> tuple[dict[str, Any] | None, bool] | None:
     """The verification on screen, if any, and whether the page is a full-page
-    check; None when the page could not be read (it is being replaced)."""
+    check; None when the page could not be read (it is being replaced). Raises
+    RESULT_TOO_LARGE for a page too big for the Host to pass on."""
     try:
         captured = _page_snapshot(bridge, view_id)
         left, top, width, height = _viewport(bridge, view_id, captured)
-    except (BridgeFailure, ToolError, TypeError, ValueError):
+    except BridgeFailure as error:
+        if error.code == "RESULT_TOO_LARGE":
+            raise
+        return None
+    except (ToolError, TypeError, ValueError):
         return None
     documents = captured.get("documents")
     strings = captured.get("strings")
@@ -1248,9 +1267,17 @@ def _checkbox_point(bridge: Bridge, view_id: str, node: Any) -> tuple[float, flo
     return left + min(30.0, (right - left) / 2), (top + bottom) / 2
 
 
+def _same_page(one: str, other: str) -> bool:
+    """Whether two addresses differ at most in their query or fragment, which a check that starts over changes."""
+    return re.split(r"[?#]", one, maxsplit=1)[0] == re.split(r"[?#]", other, maxsplit=1)[0]
+
+
 def _verify(bridge: Bridge, view_id: str, sleep: Callable[[float], None]) -> dict[str, Any]:
     """Click a checkbox verification once, as a person would, then report what followed."""
-    found = _verification(bridge, view_id)
+    try:
+        found, was_check_page = _read_verification(bridge, view_id) or (None, False)
+    except BridgeFailure:
+        found, was_check_page = None, False
     if found is None or found["kind"] == "blocked":
         raise ToolError("NO_VERIFICATION", "There is no checkbox verification on screen.")
     if found["kind"] == "challenge":
@@ -1267,14 +1294,22 @@ def _verify(bridge: Bridge, view_id: str, sleep: Callable[[float], None]) -> dic
     _mouse(bridge, view_id, "mousePressed", x, y, button="left", clickCount=1)
     _mouse(bridge, view_id, "mouseReleased", x, y, button="left", clickCount=1)
     outcome = "unknown"
-    started_over = False
+    started_over = moved_on = False
     gone = 0
     waited = 0.0
     # One that goes away at the end of the wait still gets its second read.
     while waited < VERIFY_SETTLE_S or 0 < gone < VERIFY_GONE_READS:
         sleep(VERIFY_POLL_S)
         waited += VERIFY_POLL_S
-        read = _read_verification(bridge, view_id)
+        try:
+            read = _read_verification(bridge, view_id)
+        except BridgeFailure:
+            # Too big to read, which the page with the verification was not. It
+            # is another page when that was a full-page check or the address
+            # changed; otherwise the same page grew, and may still show it.
+            url = (_find_view(bridge, view_id) or {}).get("url")
+            another = was_check_page or (isinstance(url, str) and url != "" and not _same_page(url, found["url"]))
+            read = (None, False) if another else None
         if read is None:
             # Mid-navigation: it says nothing about the verification.
             gone = 0
@@ -1289,7 +1324,11 @@ def _verify(bridge: Bridge, view_id: str, sleep: Callable[[float], None]) -> dic
                 outcome = "passed"
                 break
             continue
-        started_over = started_over or gone > 0 or after is None or after["url"] != found["url"]
+        if after is not None and not check_page and (was_check_page or not _same_page(after["url"], found["url"])):
+            # The next page has a verification of its own.
+            moved_on = True
+        else:
+            started_over = started_over or moved_on or gone > 0 or after is None or after["url"] != found["url"]
         gone = 0
     nexts = {
         "passed": "The verification is gone; carry on.",
@@ -1299,6 +1338,8 @@ def _verify(bridge: Bridge, view_id: str, sleep: Callable[[float], None]) -> dic
     }
     if outcome == "unknown" and started_over:
         nexts["unknown"] = "The verification started over: call browser_handoff. Do not click it again."
+    elif outcome == "unknown" and moved_on:
+        nexts["unknown"] = "The page moved on and the new one has a verification of its own: take a new browser_snapshot and follow it."
     return {"verification": outcome, "next": nexts[outcome]}
 
 
@@ -1500,7 +1541,11 @@ def _capture_screenshot(bridge: Bridge, view_id: str, quality: int) -> dict[str,
 def screenshot(bridge: Bridge, view_id: str) -> dict[str, Any]:
     # A 0x0 page never paints, and Page.captureScreenshot then never answers.
     try:
-        _, _, width, height = _viewport(bridge, view_id, _page_snapshot(bridge, view_id))
+        try:
+            _, _, width, height = _viewport(bridge, view_id, _page_snapshot(bridge, view_id))
+        except BridgeFailure:
+            # A big page's snapshot is over what the Host passes on.
+            _, _, width, height = _ask_viewport(bridge, view_id)
     except (TypeError, ValueError):
         width = height = 1.0
     if width <= 0 or height <= 0:

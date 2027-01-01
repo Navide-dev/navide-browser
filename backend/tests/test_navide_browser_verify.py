@@ -22,9 +22,14 @@ SORRY = "https://www.google.com/sorry/index?continue=x"
 
 
 class VerifyBridge:
-    """A fake Host page holding iframes; a test swaps them as the page changes."""
+    """A fake Host page holding iframes; a test swaps them as the page changes.
 
-    def __init__(self, frames: list[tuple[str, list[float]]], url: str = SORRY, href: str | None = None) -> None:
+    `old_app`: one that gives neither the loading state nor the document box."""
+
+    def __init__(
+        self, frames: list[tuple[str, list[float]]], url: str = SORRY, href: str | None = None, old_app: bool = False,
+    ) -> None:
+        self.old_app = old_app
         self.frames = frames
         self.url = url
         self.href = href or url
@@ -34,7 +39,8 @@ class VerifyBridge:
     def __call__(self, operation: str, arguments: dict[str, Any]) -> Any:
         self.calls.append((operation, arguments))
         if operation == "list":
-            return {"views": [{"viewId": "v1", "space": "s", "owner": "agent", "control": "agent", "state": "running"}]}
+            view = {"viewId": "v1", "space": "s", "owner": "agent", "control": "agent", "state": "running", "url": self.url}
+            return {"views": [view if self.old_app else {**view, "loading": False}]}
         assert operation == "cdp", operation
         method = arguments["method"]
         params = arguments.get("params") or {}
@@ -48,7 +54,7 @@ class VerifyBridge:
                 value = json.dumps([0, 0, 1280, 800])
             return {"result": {"result": {"type": "string", "value": value}}}
         if method == "DOMSnapshot.captureSnapshot":
-            strings = [self.url, "IFRAME", "src", "DIV"]
+            strings = [self.url, "IFRAME", "src", "DIV" if self.old_app else "#document"]
             names, attributes, indexes, bounds = [3], [[]], [0], [[0, 0, 1280, 800]]
             for src, box in self.frames:
                 strings.append(src)
@@ -80,6 +86,9 @@ class VerifyBridge:
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(browser.time, "sleep", lambda _: None)
+    # The wait after a click is bound when the module loads: same reads, shorter.
+    monkeypatch.setattr(browser, "VERIFY_SETTLE_S", browser.VERIFY_SETTLE_S / 100)
+    monkeypatch.setattr(browser, "VERIFY_POLL_S", browser.VERIFY_POLL_S / 100)
     browser._verify_tries.clear()  # noqa: SLF001
     browser._search_times.clear()  # noqa: SLF001
 
@@ -106,9 +115,10 @@ def test_a_visible_picture_challenge_goes_to_the_user() -> None:
     assert "browser_handoff" in answer["verification"]["next"]
 
 
-def test_a_hidden_challenge_frame_is_ignored() -> None:
+@pytest.mark.parametrize("old_app", [False, True])
+def test_a_hidden_challenge_frame_is_ignored(old_app: bool) -> None:
     # reCAPTCHA keeps its picture frame off screen until it is needed.
-    answer = _snapshot(VerifyBridge([(ANCHOR, [100, 200, 304, 78]), (BFRAME, [0, -10000, 400, 580])]))
+    answer = _snapshot(VerifyBridge([(ANCHOR, [100, 200, 304, 78]), (BFRAME, [0, -10000, 400, 580])], old_app=old_app))
     assert answer["verification"]["kind"] == "checkbox"
 
 
@@ -120,8 +130,9 @@ def test_the_unusual_traffic_page_without_a_widget_says_not_to_search_again() ->
     assert _snapshot(VerifyBridge([]))["verification"]["kind"] == "blocked"
 
 
-def test_verify_clicks_the_checkbox_once_and_sees_it_pass() -> None:
-    bridge = VerifyBridge([(ANCHOR, [100, 200, 304, 78])])
+@pytest.mark.parametrize("old_app", [False, True])
+def test_verify_clicks_the_checkbox_once_and_sees_it_pass(old_app: bool) -> None:
+    bridge = VerifyBridge([(ANCHOR, [100, 200, 304, 78])], old_app=old_app)
 
     def passed(page: VerifyBridge) -> None:
         page.frames, page.url = [], "https://www.google.com/search?q=hotel"
@@ -134,8 +145,9 @@ def test_verify_clicks_the_checkbox_once_and_sees_it_pass() -> None:
     ]
 
 
-def test_verify_reports_a_challenge_that_appears_after_the_click() -> None:
-    bridge = VerifyBridge([(ANCHOR, [100, 200, 304, 78])])
+@pytest.mark.parametrize("old_app", [False, True])
+def test_verify_reports_a_challenge_that_appears_after_the_click(old_app: bool) -> None:
+    bridge = VerifyBridge([(ANCHOR, [100, 200, 304, 78])], old_app=old_app)
     bridge.on_click = lambda page: page.frames.append((BFRAME, [100, 100, 400, 580]))
     answer = browser.run_tool("browser.act", {"space": "s", "action": "verify"}, bridge, None)
     assert answer["verification"] == "challenge"
