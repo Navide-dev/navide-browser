@@ -1304,12 +1304,10 @@ def _verify(bridge: Bridge, view_id: str, sleep: Callable[[float], None]) -> dic
         try:
             read = _read_verification(bridge, view_id)
         except BridgeFailure:
-            # Too big to read, which the page with the verification was not. It
-            # is another page when that was a full-page check or the address
-            # changed; otherwise the same page grew, and may still show it.
-            url = (_find_view(bridge, view_id) or {}).get("url")
-            another = was_check_page or (isinstance(url, str) and url != "" and not _same_page(url, found["url"]))
-            read = (None, False) if another else None
+            # Too big to read, which the page with the verification was not. A
+            # full-page check gave way to another page. Any other page may have
+            # grown, and changed its own address, with the verification still on it.
+            read = (None, False) if was_check_page else None
         if read is None:
             # Mid-navigation: it says nothing about the verification.
             gone = 0

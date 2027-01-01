@@ -225,14 +225,15 @@ def test_a_page_that_cannot_be_read_did_not_pass() -> None:
 @pytest.mark.parametrize(("first", "pages"), [
     (WIDGET, [BIG]),
     (WIDGET, [UNREADABLE, NEXT_BIG]),
-    (PLAIN_WIDGET, [NEXT_BIG]),
 ])
-def test_a_verification_that_gave_way_to_a_big_page_passed(first: str, pages: list[str]) -> None:
+def test_a_full_page_check_that_gave_way_to_a_big_page_passed(first: str, pages: list[str]) -> None:
     assert _verify(pages, first)["verification"] == "passed"
 
 
-def test_a_page_that_only_grew_too_big_may_still_show_its_verification() -> None:
-    answer = _verify([BIG], PLAIN_WIDGET)
+@pytest.mark.parametrize("pages", [[BIG], [NEXT_BIG]])
+def test_a_page_that_grew_too_big_may_still_show_its_verification(pages: list[str]) -> None:
+    # A page can change its own address without being replaced.
+    answer = _verify(pages, PLAIN_WIDGET)
     assert answer["verification"] == "unknown" and "screenshot" in answer["next"]
 
 
